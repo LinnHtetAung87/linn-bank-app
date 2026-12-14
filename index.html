@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linn Bank — Demo Banking App</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="phone">
+
+<header id="appHeader">
+  <div class="brand">
+    <span class="avatar" aria-hidden="true">L</span>
+    <div>
+      <p class="greeting" id="greeting">Hello</p>
+      <h1>Linn Bank <span class="badge">DEMO</span></h1>
+    </div>
+  </div>
+  <div class="row">
+    <button id="bellBtn" class="icon-btn bell" hidden aria-label="Notifications" title="Notifications">🔔<span id="bellBadge" class="bell-badge" hidden>0</span></button>
+    <button id="logoutBtn" class="icon-btn" hidden aria-label="Log out" title="Log out">⎋</button>
+  </div>
+</header>
+
+<section id="loginView" class="login">
+  <div class="login-hero">
+    <span class="logo">£</span>
+    <h2>Welcome to Linn Bank</h2>
+    <p>Demo bank — no real money</p>
+  </div>
+  <div class="card login-card">
+    <h3>Sign in</h3>
+    <p class="muted">Enter the admin password to continue.</p>
+    <input id="passwordInput" type="password" placeholder="Password" autocomplete="current-password">
+    <button id="loginBtn" class="primary pill">Sign in</button>
+    <p id="loginError" class="error"></p>
+  </div>
+</section>
+
+<main id="appView" hidden>
+
+  <!-- HOME -->
+  <section class="tab-panel" id="panel-home">
+    <div class="balance-card">
+      <p class="balance-label">Total balance</p>
+      <strong id="totalBalance" class="balance-amount">£0</strong>
+      <p class="balance-sub"><span id="accountsCount">0</span> accounts · Total in GBP (demo rates) · Demo — no real money</p>
+      <div class="balance-row">
+        <div><span>In this month</span><strong id="monthIn">£0</strong></div>
+        <div><span>Out this month</span><strong id="monthOut">£0</strong></div>
+      </div>
+    </div>
+
+    <div class="quick-actions">
+      <button class="qa" id="qaDeposit"><span class="qa-icon">↓</span>Deposit</button>
+      <button class="qa" id="qaWithdraw"><span class="qa-icon">↑</span>Withdraw</button>
+      <button class="qa" id="qaTransfer"><span class="qa-icon">⇄</span>Transfer</button>
+      <button class="qa" id="qaCards"><span class="qa-icon">▭</span>Cards</button>
+    </div>
+
+    <section class="card" id="notificationsCard" hidden>
+      <div class="row between"><h2>Notifications</h2><button id="markReadBtn" class="ghost pill small">Mark all read</button></div>
+      <div id="notificationsList"></div>
+    </section>
+
+    <section class="card">
+      <h2>Spending analytics</h2>
+      <p class="muted">Outflows by category this month</p>
+      <div id="categoryChart"></div>
+      <p class="muted">Last 6 months · in vs out</p>
+      <div id="monthsChart"></div>
+    </section>
+
+    <section class="card">
+      <h2>Credit score <span class="badge">DEMO</span></h2>
+      <div class="row between"><strong id="creditScore" class="score-big">—</strong>
+        <span id="creditBand" class="badge"></span></div>
+      <p class="muted" id="creditNote"></p>
+      <div id="creditFactors"></div>
+      <p class="muted">Score history</p>
+      <div id="creditHistory"></div>
+    </section>
+
+    <section class="card">
+      <h2>Rewards &amp; cashback</h2>
+      <div class="row between"><strong id="rewardsPoints" class="score-big">0 pts</strong>
+        <span id="rewardsValue" class="muted"></span></div>
+      <p class="muted" id="rewardsRate"></p>
+      <div class="grid">
+        <select id="redeemAccount"></select>
+        <input id="redeemPoints" type="number" min="1" step="1" placeholder="Points to redeem (100 = £1)">
+        <button id="redeemBtn" class="primary pill">Redeem cashback</button>
+      </div>
+      <div id="rewardsHistory"></div>
+    </section>
+
+    <section class="card">
+      <h2>Savings goals</h2>
+      <div id="goalsList"></div>
+      <div class="grid">
+        <input id="goalName" placeholder="Goal name (e.g. Holiday)">
+        <input id="goalTarget" type="number" min="0" step="0.01" placeholder="Target amount">
+        <select id="goalAccount"></select>
+        <button id="createGoalBtn" class="primary pill">Create goal</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row between"><h2>Accounts</h2><button id="seedBtn" class="ghost pill small">Load demo data</button></div>
+      <div id="accountsList"></div>
+    </section>
+
+    <section class="card">
+      <h2>Transactions</h2>
+      <div class="grid">
+        <input id="txSearch" placeholder="Search note / account">
+        <select id="txFilter">
+          <option value="">All types</option><option value="deposit">Deposits</option>
+          <option value="withdraw">Withdrawals</option><option value="transfer_in">Transfers in</option>
+          <option value="transfer_out">Transfers out</option>
+          <option value="interest">Interest</option><option value="goal">Savings goals</option>
+          <option value="payee">Payee payments</option><option value="direct_debit">Direct debits</option>
+          <option value="loan">Loans</option><option value="loan_repayment">Loan repayments</option>
+          <option value="reward">Cashback</option>
+        </select>
+        <select id="txAccount"><option value="">All accounts</option></select>
+      </div>
+      <p id="statementLine" class="muted"></p>
+      <div class="row">
+        <button id="exportCsvBtn" class="ghost pill small">Export CSV</button>
+        <button id="printStatementBtn" class="ghost pill small">Print statement</button>
+      </div>
+      <div id="txList"></div>
+    </section>
+  </section>
+
+  <!-- CARDS -->
+  <section class="tab-panel" id="panel-cards" hidden>
+    <section class="card">
+      <h2>Virtual cards <span class="badge">DEMO</span></h2>
+      <p class="muted">Demo cards only — not real payment cards.</p>
+      <div id="cardsList"></div>
+      <section id="cardDetails" class="card-details" hidden>
+        <div class="row between"><h3>Card details <span class="badge">DEMO</span></h3>
+          <button id="closeCardDetailsBtn" class="ghost pill small">Close</button></div>
+        <p class="muted" id="cardDetailsNote"></p>
+        <div class="detail-row"><span>Card number</span><strong id="cdNumber"></strong>
+          <button id="copyNumberBtn" class="ghost pill small">Copy</button></div>
+        <div class="detail-row"><span>Expiry date</span><strong id="cdExpiry"></strong></div>
+        <div class="detail-row"><span>CVV</span><strong id="cdCvv"></strong>
+          <button id="copyCvvBtn" class="ghost pill small">Copy</button></div>
+        <div class="detail-row"><span>Cardholder name</span><strong id="cdHolder"></strong></div>
+        <div class="detail-row"><span>Billing address</span><strong id="cdAddress"></strong></div>
+        <div class="detail-row"><span>Account</span><strong id="cdAccount"></strong></div>
+        <div class="detail-row"><span>Sort code</span><strong id="cdSortCode"></strong>
+          <button id="copySortCodeBtn" class="ghost pill small">Copy</button></div>
+        <div class="detail-row"><span>Account number</span><strong id="cdAccountNumber"></strong>
+          <button id="copyAccountNumberBtn" class="ghost pill small">Copy</button></div>
+      </section>
+      <div class="grid">
+        <select id="cardAccount"></select>
+        <button id="issueCardBtn" class="primary pill">Issue virtual card</button>
+      </div>
+    </section>
+  </section>
+
+  <!-- PAYMENTS -->
+  <section class="tab-panel" id="panel-payments" hidden>
+    <section class="card">
+      <h2>Move money</h2>
+      <div class="grid">
+        <select id="moveKind">
+          <option value="deposit">Deposit</option>
+          <option value="withdraw">Withdraw</option>
+          <option value="transfer">Transfer between accounts</option>
+        </select>
+        <select id="fromAccount"></select>
+        <select id="toAccount" hidden></select>
+        <input id="moveAmount" type="number" min="0" step="0.01" placeholder="Amount £">
+        <input id="moveNote" placeholder="Note (optional)">
+        <select id="moveCategory">
+          <option>Other</option><option>Income</option><option>Food</option><option>Transport</option>
+          <option>Shopping</option><option>Bills</option><option>Health</option><option>Education</option>
+          <option>Entertainment</option><option>Savings</option>
+        </select>
+        <button id="moveBtn" class="primary pill">Confirm</button>
+      </div>
+      <p id="moveError" class="error"></p>
+    </section>
+
+    <section class="card">
+      <h2>Loan calculator</h2>
+      <div class="grid">
+        <input id="loanAmount" type="number" min="0" placeholder="Loan amount £" value="10000">
+        <input id="loanRate" type="number" min="0" step="0.1" placeholder="Annual rate %" value="6.5">
+        <input id="loanYears" type="number" min="1" placeholder="Term (years)" value="5">
+        <button id="loanBtn" class="primary pill">Calculate</button>
+      </div>
+      <p id="loanResult" class="muted"></p>
+    </section>
+
+    <section class="card">
+      <div class="row between"><h2>Scheduled payments</h2>
+        <button id="runDueBtn" class="ghost pill small">Run due payments</button></div>
+      <div id="scheduledList"></div>
+      <div class="grid">
+        <select id="schedFrom"></select>
+        <select id="schedTo"></select>
+        <input id="schedExternal" placeholder="…or external name (e.g. Landlord)">
+        <input id="schedAmount" type="number" min="0" step="0.01" placeholder="Amount">
+        <select id="schedFrequency"><option value="monthly">Monthly</option><option value="weekly">Weekly</option></select>
+        <input id="schedDate" type="date">
+        <button id="createScheduledBtn" class="primary pill">Schedule payment</button>
+      </div>
+      <p id="schedError" class="error"></p>
+    </section>
+
+    <section class="card">
+      <h2>Payees</h2>
+      <div id="payeesList"></div>
+      <div class="grid">
+        <input id="payeeName" placeholder="Payee name">
+        <input id="payeeAccountNumber" placeholder="Account number (demo)">
+        <input id="payeeSortCode" placeholder="Sort code (demo)">
+        <button id="createPayeeBtn" class="primary pill">Save payee</button>
+      </div>
+      <h3>Pay a payee</h3>
+      <div class="grid">
+        <select id="payPayeeSelect"></select>
+        <select id="payeeFrom"></select>
+        <input id="payPayeeAmount" type="number" min="0" step="0.01" placeholder="Amount">
+        <input id="payPayeeNote" placeholder="Reference (optional)">
+        <button id="payPayeeBtn" class="primary pill">Pay payee</button>
+      </div>
+      <p id="payeeError" class="error"></p>
+    </section>
+
+    <section class="card">
+      <div class="row between"><h2>Direct debits</h2>
+        <button id="runDdBtn" class="ghost pill small">Run due direct debits</button></div>
+      <div id="directDebitsList"></div>
+      <div class="grid">
+        <input id="ddName" placeholder="Name (e.g. Electricity)">
+        <input id="ddAmount" type="number" min="0" step="0.01" placeholder="Amount">
+        <select id="ddFrom"></select>
+        <input id="ddDay" type="number" min="1" max="31" step="1" placeholder="Day of month (1–31)">
+        <button id="createDdBtn" class="primary pill">Create direct debit</button>
+      </div>
+      <p id="ddError" class="error"></p>
+    </section>
+
+    <section class="card">
+      <h2>Loans <span class="badge">DEMO</span></h2>
+      <div id="loansList"></div>
+      <h3>Apply for a loan</h3>
+      <div class="grid">
+        <select id="loanAccount"></select>
+        <input id="loanApplyAmount" type="number" min="0" step="0.01" placeholder="Amount £">
+        <input id="loanTerm" type="number" min="1" max="60" step="1" placeholder="Term (months)">
+        <input id="loanPurpose" placeholder="Purpose (optional)">
+        <button id="applyLoanBtn" class="primary pill">Apply</button>
+      </div>
+      <p id="loanApplyResult" class="muted"></p>
+      <p id="loanError" class="error"></p>
+    </section>
+  </section>
+
+  <!-- MORE -->
+  <section class="tab-panel" id="panel-more" hidden>
+    <section class="card">
+      <h2>Open account</h2>
+      <div class="grid">
+        <input id="newName" placeholder="Account name">
+        <select id="newType"><option value="current">Current</option><option value="savings">Savings</option></select>
+        <select id="newCurrency"><option value="GBP">GBP £</option><option value="USD">USD $</option><option value="EUR">EUR €</option></select>
+        <input id="newOpening" type="number" min="0" step="0.01" placeholder="Opening balance £">
+        <button id="createAccountBtn" class="primary pill">Open account</button>
+      </div>
+    </section>
+    <section class="card">
+      <h2>Savings interest</h2>
+      <p class="muted">Demo interest on savings accounts. Projected yearly interest is shown on each savings account.</p>
+      <div class="grid">
+        <input id="interestRate" type="number" min="0" step="0.1" value="4" placeholder="APR %">
+        <button id="applyInterestBtn" class="primary pill">Apply monthly interest</button>
+      </div>
+      <p id="interestResult" class="muted"></p>
+    </section>
+
+    <section class="card">
+      <h2>Currency converter</h2>
+      <p class="muted">Fixed demo rates: 1 USD = £0.79 · 1 EUR = £0.85</p>
+      <div class="grid">
+        <input id="convAmount" type="number" min="0" step="0.01" placeholder="Amount" value="100">
+        <select id="convFrom"><option>GBP</option><option>USD</option><option>EUR</option></select>
+        <select id="convTo"><option>USD</option><option>GBP</option><option>EUR</option></select>
+        <button id="convertBtn" class="primary pill">Convert</button>
+      </div>
+      <p id="convResult" class="muted"></p>
+    </section>
+
+    <section class="card">
+      <h2>Email notifications</h2>
+      <p class="muted" id="emailStatus">Checking email status…</p>
+      <p class="muted" id="emailQueueStatus"></p>
+      <p class="muted" id="stripeStatus">Stripe: not applicable — demo bank, no real money.</p>
+    </section>
+
+    <section class="card">
+      <h2>About</h2>
+      <p class="muted">Linn Bank is a demo banking app. No real money, no real cards — balances are sample data stored in a database for demonstration.</p>
+    </section>
+  </section>
+
+  <section id="printStatement" class="print-only"></section>
+
+  <nav class="bottom-nav" aria-label="Main">
+    <button class="nav-btn active" data-tab="home"><span class="nav-icon">⌂</span>Home</button>
+    <button class="nav-btn" data-tab="cards"><span class="nav-icon">▭</span>Cards</button>
+    <button class="nav-btn" data-tab="payments"><span class="nav-icon">⇄</span>Payments</button>
+    <button class="nav-btn" data-tab="more"><span class="nav-icon">•••</span>More</button>
+  </nav>
+</main>
+
+</div>
+<p id="toast" class="toast" hidden></p>
+<script src="app.js"></script>
+</body>
+</html>

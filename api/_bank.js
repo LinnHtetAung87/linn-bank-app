@@ -1,0 +1,862 @@
+'use strict';
+const crypto = require('crypto');
+const { Pool } = require('pg');
+let pool, ready;
+function getPool() {
+  if (pool) return pool;
+  const cs = process.env.DATABASE_URL; let ssl;
+  try { if (new URL(cs).hostname.includes('neon.tech')) ssl = { rejectUnauthorized: false }; } catch (_) {}
+  pool = new Pool({ connectionString: cs, ssl, max: 3 });
+  return pool;
+}
+function passwordMatches(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string' || !expected) return false;
+  return crypto.timingSafeEqual(
+    crypto.createHash('sha256').update(provided).digest(),
+    crypto.createHash('sha256').update(expected).digest());
+}
+async function ensure(db) {
+  if (!ready) ready = (async () => {
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_accounts(
+      id SERIAL PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL DEFAULT 'current',
+      account_number TEXT NOT NULL, balance NUMERIC(14,2) NOT NULL DEFAULT 0,
+      frozen BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_transactions(
+      id SERIAL PRIMARY KEY, account_id INT NOT NULL REFERENCES bank_accounts(id) ON DELETE CASCADE,
+      type TEXT NOT NULL, amount NUMERIC(14,2) NOT NULL, note TEXT DEFAULT '',
+      counterparty TEXT DEFAULT '', balance_after NUMERIC(14,2),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_cards(
+      id SERIAL PRIMARY KEY, account_id INT NOT NULL REFERENCES bank_accounts(id) ON DELETE CASCADE,
+      masked TEXT NOT NULL, expiry TEXT NOT NULL, frozen BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`ALTER TABLE bank_accounts ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'GBP'`);
+    await db.query(`ALTER TABLE bank_accounts ADD COLUMN IF NOT EXISTS sort_code TEXT NOT NULL DEFAULT ''`);
+    await db.query(`ALTER TABLE bank_accounts ADD COLUMN IF NOT EXISTS last_interest_month TEXT NOT NULL DEFAULT ''`);
+    await db.query(`UPDATE bank_accounts SET sort_code =
+      lpad(floor(random()*90+10)::int::text,2,'0') || '-' ||
+      lpad(floor(random()*90+10)::int::text,2,'0') || '-' ||
+      lpad(floor(random()*90+10)::int::text,2,'0')
+      WHERE sort_code IS NULL OR sort_code=''`);
+    await db.query(`ALTER TABLE bank_transactions ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'Other'`);
+    await db.query(`ALTER TABLE bank_cards ADD COLUMN IF NOT EXISTS online_payments BOOLEAN NOT NULL DEFAULT TRUE`);
+    await db.query(`ALTER TABLE bank_cards ADD COLUMN IF NOT EXISTS atm BOOLEAN NOT NULL DEFAULT TRUE`);
+    await db.query(`ALTER TABLE bank_cards ADD COLUMN IF NOT EXISTS contactless BOOLEAN NOT NULL DEFAULT TRUE`);
+    await db.query(`ALTER TABLE bank_cards ADD COLUMN IF NOT EXISTS monthly_limit NUMERIC(14,2) NOT NULL DEFAULT 1000`);
+    await db.query(`ALTER TABLE bank_cards ADD COLUMN IF NOT EXISTS full_number TEXT DEFAULT ''`);
+    await db.query(`ALTER TABLE bank_cards ADD COLUMN IF NOT EXISTS cvv TEXT DEFAULT ''`);
+    await db.query(`ALTER TABLE bank_cards ADD COLUMN IF NOT EXISTS cardholder TEXT DEFAULT ''`);
+    await db.query(`ALTER TABLE bank_cards ADD COLUMN IF NOT EXISTS billing_address TEXT DEFAULT ''`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_goals(
+      id SERIAL PRIMARY KEY, name TEXT NOT NULL,
+      account_id INT REFERENCES bank_accounts(id) ON DELETE SET NULL,
+      target NUMERIC(14,2) NOT NULL, saved NUMERIC(14,2) NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_scheduled(
+      id SERIAL PRIMARY KEY, from_account_id INT NOT NULL REFERENCES bank_accounts(id) ON DELETE CASCADE,
+      to_account_id INT REFERENCES bank_accounts(id) ON DELETE SET NULL,
+      external_name TEXT DEFAULT '', amount NUMERIC(14,2) NOT NULL,
+      frequency TEXT NOT NULL DEFAULT 'monthly', next_date DATE NOT NULL,
+      active BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_payees(
+      id SERIAL PRIMARY KEY, name TEXT NOT NULL, account_number TEXT NOT NULL DEFAULT '',
+      sort_code TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_direct_debits(
+      id SERIAL PRIMARY KEY, name TEXT NOT NULL, amount NUMERIC(14,2) NOT NULL,
+      from_account_id INT NOT NULL REFERENCES bank_accounts(id) ON DELETE CASCADE,
+      day_of_month INT NOT NULL DEFAULT 1, active BOOLEAN NOT NULL DEFAULT TRUE,
+      last_run_month TEXT DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_credit_history(
+      id SERIAL PRIMARY KEY, score INT NOT NULL, band TEXT NOT NULL,
+      snapshot_date DATE NOT NULL UNIQUE, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_loans(
+      id SERIAL PRIMARY KEY, account_id INT REFERENCES bank_accounts(id) ON DELETE SET NULL,
+      amount NUMERIC(14,2) NOT NULL, term_months INT NOT NULL, purpose TEXT DEFAULT '',
+      apr NUMERIC(6,2) NOT NULL DEFAULT 0, monthly_payment NUMERIC(14,2) NOT NULL DEFAULT 0,
+      outstanding NUMERIC(14,2) NOT NULL DEFAULT 0, repaid NUMERIC(14,2) NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'pending', reason TEXT DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_rewards(
+      id SERIAL PRIMARY KEY, points INT NOT NULL, type TEXT NOT NULL DEFAULT 'earn',
+      description TEXT DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_notifications(
+      id SERIAL PRIMARY KEY, message TEXT NOT NULL, is_read BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS email_queue(
+      id SERIAL PRIMARY KEY, kind TEXT, to_email TEXT, subject TEXT,
+      status TEXT, detail TEXT, provider_id TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(), sent_at TIMESTAMPTZ)`);
+  })();
+  return ready;
+}
+const num = v => Math.round(parseFloat(v) * 100) / 100;
+function validAmount(v) { const a = num(v); return Number.isFinite(a) && a > 0 && a <= 10000000 ? a : null; }
+async function getAccount(db, id) {
+  const r = await db.query('SELECT * FROM bank_accounts WHERE id=$1', [id]);
+  return r.rows[0] || null;
+}
+/* --- Transactions + row locks (prevent double-spend) ---
+   `db` is normally the pg Pool. withTransaction checks out ONE client,
+   BEGINs, and every query in fn must go through that client so balance
+   check + debit + ledger insert commit or roll back together.
+   Nested calls (e.g. runDuePayments -> transfer) join the open
+   transaction instead of BEGINning again. */
+async function withTransaction(db, fn) {
+  if (!db || db._isTxClient || typeof db.connect !== 'function') return fn(db);
+  const client = await db.connect();
+  client._isTxClient = true;
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    throw e;
+  } finally {
+    client._isTxClient = false;
+    if (client.release) client.release();
+  }
+}
+/* Run fn in a SAVEPOINT inside an open transaction so a caught failure
+   (e.g. a notification insert, or one scheduled payment) does not leave
+   the whole transaction aborted. Outside a transaction it just runs fn. */
+let _savepointSeq = 0;
+async function withSavepoint(db, fn) {
+  if (!db || !db._isTxClient) return fn();
+  const name = 'sp_' + (++_savepointSeq);
+  await db.query('SAVEPOINT ' + name);
+  try {
+    const result = await fn();
+    await db.query('RELEASE SAVEPOINT ' + name);
+    return result;
+  } catch (e) {
+    try { await db.query('ROLLBACK TO SAVEPOINT ' + name); } catch (_) {}
+    try { await db.query('RELEASE SAVEPOINT ' + name); } catch (_) {}
+    throw e;
+  }
+}
+function validAccountId(id) {
+  const n = Math.floor(parseFloat(id));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+/* SELECT ... FOR UPDATE: concurrent money moves on the same account
+   serialise here, so the balance check below sees the latest balance. */
+async function lockAccount(db, id) {
+  const n = validAccountId(id);
+  if (!n) return null;
+  const r = await db.query('SELECT * FROM bank_accounts WHERE id=$1 FOR UPDATE', [n]);
+  return r.rows[0] || null;
+}
+/* Lock several accounts in id order (consistent order = no deadlocks
+   between opposite-direction transfers). Returns Map id -> row. */
+async function lockAccounts(db, ids) {
+  const uniq = [...new Set(ids.map(validAccountId).filter(Boolean))].sort((a, b) => a - b);
+  const map = new Map();
+  if (!uniq.length) return map;
+  const r = await db.query(
+    'SELECT * FROM bank_accounts WHERE id = ANY($1::int[]) ORDER BY id FOR UPDATE', [uniq]);
+  for (const row of r.rows) map.set(row.id, row);
+  return map;
+}
+async function applyTx(db, account, type, amount, note, counterparty, delta, category) {
+  // Relative update + RETURNING: never writes a stale computed balance.
+  // Callers still lock the row first so their balance/frozen checks hold.
+  const upd = await db.query(
+    'UPDATE bank_accounts SET balance = balance + $1 WHERE id=$2 RETURNING balance',
+    [delta, account.id]);
+  if (!upd.rows[0]) throw err('Account not found');
+  const bal = num(parseFloat(upd.rows[0].balance));
+  const r = await db.query(
+    `INSERT INTO bank_transactions(account_id,type,amount,note,counterparty,balance_after,category)
+     VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+    [account.id, type, amount, note || '', counterparty || '', bal, cleanCategory(category)]);
+  return { balance: bal, transaction: r.rows[0] };
+}
+/* --- Resend notification email (env-ready; Stripe N/A: demo bank, no real money) ---
+   Set RESEND_API_KEY + EMAIL_FROM + NOTIFY_EMAIL to send for real. Until then
+   every main money movement is recorded in email_queue as queued. Email is
+   attempted only AFTER the money transaction commits and never throws, so it
+   can never block or fail the transaction. Keys are never returned/logged. */
+function integrationsStatus(env) {
+  env = env || process.env;
+  const resendKey = String(env.RESEND_API_KEY || '').trim();
+  const emailFrom = String(env.EMAIL_FROM || '').trim();
+  const notifyEmail = String(env.NOTIFY_EMAIL || '').trim();
+  return {
+    stripeConfigured: false,
+    stripeNote: 'Stripe not applicable — demo bank, no real money.',
+    resendConfigured: !!resendKey,
+    emailFromConfigured: !!emailFrom,
+    notifyEmailConfigured: !!notifyEmail,
+    emailConfigured: !!(resendKey && emailFrom && notifyEmail),
+  };
+}
+function stripSecrets(text, env) {
+  let out = String(text || '');
+  for (const k of ['RESEND_API_KEY', 'STRIPE_SECRET_KEY']) {
+    const v = String((env || process.env)[k] || '').trim();
+    if (v) out = out.split(v).join('[redacted]');
+  }
+  return out.replace(/re_[A-Za-z0-9_]+/g, '[redacted]')
+    .replace(/sk_(test|live)_[A-Za-z0-9]+/g, '[redacted]');
+}
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g,
+    c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+const EMAIL_KIND_LABELS = { deposit: 'Deposit', withdraw: 'Withdrawal',
+  transfer: 'Transfer', pay_payee: 'Payee payment' };
+function transactionEmailContent(details) {
+  const d = details || {};
+  const label = EMAIL_KIND_LABELS[d.kind] || 'Transaction';
+  const amount = num(d.amount);
+  const currency = d.currency || 'GBP';
+  const subject = 'Linn Bank (demo): ' + label + ' of ' + amount + ' ' + currency +
+    (d.accountName ? ' — ' + d.accountName : '');
+  const lines = [
+    label + ' of ' + amount + ' ' + currency +
+      (d.accountName ? ' · Account: ' + d.accountName : '') +
+      (d.counterparty ? ' · ' + d.counterparty : ''),
+    d.balanceAfter === undefined || d.balanceAfter === null ? ''
+      : 'Balance after: ' + num(d.balanceAfter) + ' ' + currency,
+    d.note ? 'Note: ' + String(d.note).slice(0, 120) : '',
+    '',
+    'Linn Bank is a demo bank — no real money was moved.',
+  ].filter(x => x !== '');
+  const text = lines.join('\n');
+  const html = '<div style="font-family:system-ui,sans-serif;line-height:1.6"><h2>' +
+    escHtml(subject) + '</h2>' + lines.map(l => '<p>' + escHtml(l) + '</p>').join('') + '</div>';
+  return { subject, text, html };
+}
+async function sendNotificationEmail(details, opts) {
+  opts = opts || {};
+  const env = opts.env || process.env;
+  const status = integrationsStatus(env);
+  const content = transactionEmailContent(details);
+  const base = { configured: status.emailConfigured,
+    resendConfigured: status.resendConfigured,
+    emailFromConfigured: status.emailFromConfigured,
+    notifyEmailConfigured: status.notifyEmailConfigured,
+    subject: content.subject };
+  const key = String(env.RESEND_API_KEY || '').trim();
+  const from = String(env.EMAIL_FROM || '').trim();
+  const to = String(env.NOTIFY_EMAIL || '').trim();
+  if (!key || !from || !/.+@.+\..+/.test(to)) {
+    const detail = 'queued — no mail provider configured';
+    return { ...base, configured: false, queued: true, sent: false, detail, note: detail };
+  }
+  try {
+    const fetchImpl = opts.fetchImpl || fetch;
+    const r = await fetchImpl('https://api.resend.com/emails', { method: 'POST',
+      headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from, to: [to], subject: content.subject,
+        html: content.html, text: content.text }),
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout
+        ? AbortSignal.timeout(15000) : undefined });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const detail = 'queued — Resend send failed: ' +
+        stripSecrets(j.message || j.name || ('HTTP ' + r.status), env);
+      return { ...base, queued: true, sent: false, detail, note: detail };
+    }
+    const detail = 'Notification email sent via Resend.';
+    return { ...base, queued: false, sent: true, providerId: j.id || null, detail, note: detail };
+  } catch (e) {
+    const detail = 'queued — Resend unreachable: ' + stripSecrets(e && e.message, env);
+    return { ...base, queued: true, sent: false, detail, note: detail };
+  }
+}
+async function recordEmail(db, details, result, opts) {
+  if (!db || typeof db.query !== 'function') return null;
+  const env = (opts && opts.env) || process.env;
+  const to = String(env.NOTIFY_EMAIL || '').trim();
+  try {
+    const r = await withSavepoint(db, () => db.query(
+      `INSERT INTO email_queue(kind,to_email,subject,status,detail,provider_id,sent_at)
+       VALUES($1,$2,$3,$4,$5,$6,CASE WHEN $7 THEN now() ELSE NULL END) RETURNING id`,
+      [(details && details.kind) || null, to || null, result.subject || null,
+       result.sent ? 'sent' : 'queued', String(result.detail || '').slice(0, 500),
+       result.providerId || null, !!result.sent]));
+    return r.rows[0] ? r.rows[0].id : null;
+  } catch (_) { return null; }
+}
+/* Send (or queue) + record in email_queue. Never throws. */
+async function notifyByEmail(db, details, opts) {
+  try {
+    const result = await sendNotificationEmail(details, opts);
+    const queueId = await recordEmail(db, details, result, opts);
+    return { ...result, queueId };
+  } catch (e) {
+    const detail = 'queued — email notification failed: ' +
+      stripSecrets(e && e.message, opts && opts.env);
+    return { configured: false, queued: true, sent: false, detail, note: detail, queueId: null };
+  }
+}
+async function emailQueueStats(db) {
+  try {
+    const r = await db.query(
+      `SELECT COUNT(*)::int AS total,
+              COUNT(*) FILTER (WHERE status='queued')::int AS queued,
+              COUNT(*) FILTER (WHERE status='sent')::int AS sent
+       FROM email_queue`);
+    const row = r.rows[0] || {};
+    return { queued: row.queued || 0, sent: row.sent || 0, total: row.total || 0 };
+  } catch (_) { return { queued: 0, sent: 0, total: 0 }; }
+}
+/* Email only for top-level movements: nested calls (scheduled payments run
+   inside another transaction) skip it, so mail is never sent for a movement
+   that later rolls back, and the fetch never holds account row locks. */
+async function emailAfterMovement(db, details, opts) {
+  if (!db || db._isTxClient || (opts && opts.email === false)) return null;
+  return notifyByEmail(db, details, opts);
+}
+async function deposit(db, id, amount, note, category, opts) {
+  let details;
+  const r = await withTransaction(db, async tx => {
+    const a = await lockAccount(tx, id); if (!a) throw err('Account not found');
+    if (a.frozen) throw err('Account is frozen');
+    const out = await applyTx(tx, a, 'deposit', amount, note, '', amount, category || 'Income');
+    await notify(tx, 'Deposit of ' + amount + ' ' + (a.currency || 'GBP') + ' into ' + a.name);
+    details = { kind: 'deposit', amount, currency: a.currency || 'GBP',
+      accountName: a.name, balanceAfter: out.balance, note };
+    return out;
+  });
+  const email = await emailAfterMovement(db, details, opts);
+  if (email) r.email = email;
+  return r;
+}
+async function withdraw(db, id, amount, note, category, opts) {
+  let details;
+  const r = await withTransaction(db, async tx => {
+    const a = await lockAccount(tx, id); if (!a) throw err('Account not found');
+    if (a.frozen) throw err('Account is frozen');
+    if (parseFloat(a.balance) < amount) throw err('Insufficient balance');
+    const out = await applyTx(tx, a, 'withdraw', amount, note, '', -amount, category);
+    await earnPoints(tx, amount, a.currency, 'Withdrawal');
+    await notify(tx, 'Withdrawal of ' + amount + ' ' + (a.currency || 'GBP') + ' from ' + a.name);
+    details = { kind: 'withdraw', amount, currency: a.currency || 'GBP',
+      accountName: a.name, balanceAfter: out.balance, note };
+    return out;
+  });
+  const email = await emailAfterMovement(db, details, opts);
+  if (email) r.email = email;
+  return r;
+}
+async function transfer(db, fromId, toId, amount, note, category, opts) {
+  if (validAccountId(fromId) && validAccountId(fromId) === validAccountId(toId))
+    throw err('Choose two different accounts');
+  let details;
+  const r = await withTransaction(db, async tx => {
+    // Both rows locked (id order) before either balance moves: the debit
+    // and credit commit together or not at all.
+    const locked = await lockAccounts(tx, [fromId, toId]);
+    const from = locked.get(validAccountId(fromId)), to = locked.get(validAccountId(toId));
+    if (!from || !to) throw err('Account not found');
+    if (from.frozen || to.frozen) throw err('One of the accounts is frozen');
+    if (parseFloat(from.balance) < amount) throw err('Insufficient balance');
+    const out = await applyTx(tx, from, 'transfer_out', amount, note, to.name, -amount, category || 'Savings');
+    const into = await applyTx(tx, to, 'transfer_in', amount, note, from.name, amount, category || 'Savings');
+    await notify(tx, 'Transfer of ' + amount + ' from ' + from.name + ' to ' + to.name);
+    details = { kind: 'transfer', amount, currency: from.currency || 'GBP',
+      accountName: from.name, counterparty: 'to ' + to.name,
+      balanceAfter: out.balance, note };
+    return { from: out, to: into };
+  });
+  const email = await emailAfterMovement(db, details, opts);
+  if (email) r.email = email;
+  return r;
+}
+function err(m) { const e = new Error(m); e.user = true; return e; }
+const RATES = { GBP: 1, USD: 0.79, EUR: 0.85 }; // demo rates: GBP per 1 unit
+const CATEGORIES = ['Income','Food','Transport','Shopping','Bills','Health','Education','Entertainment','Savings','Other'];
+const INFLOW = ['deposit','transfer_in','interest','reward','loan'];
+const OUTFLOW = ['withdraw','transfer_out','goal','payee','direct_debit','loan_repayment'];
+function cleanCategory(c) { return CATEGORIES.includes(c) ? c : 'Other'; }
+function cleanCurrency(c) { return RATES[c] ? c : 'GBP'; }
+async function notify(db, message) {
+  try {
+    await withSavepoint(db, () => db.query(
+      'INSERT INTO bank_notifications(message) VALUES($1)', [String(message).slice(0, 300)]));
+  } catch (_) {}
+}
+function genSortCode() {
+  const part = () => String(Math.floor(10 + Math.random() * 90));
+  return part() + '-' + part() + '-' + part();
+}
+function acctRow(a) {
+  const balance = parseFloat(a.balance), currency = a.currency || 'GBP';
+  return { id: a.id, name: a.name, type: a.type, accountNumber: a.account_number,
+    sortCode: a.sort_code || '',
+    balance, currency, balanceGBP: num(balance * (RATES[currency] || 1)),
+    projectedYearlyInterest: a.type === 'savings' ? num(balance * 0.04) : 0,
+    frozen: a.frozen, createdAt: a.created_at };
+}
+function goalRow(g) {
+  const target = parseFloat(g.target), saved = parseFloat(g.saved);
+  return { id: g.id, name: g.name, accountId: g.account_id, target, saved,
+    percent: target > 0 ? Math.min(100, Math.round(saved / target * 100)) : 0,
+    reached: saved >= target, createdAt: g.created_at };
+}
+function scheduledRow(s) {
+  return { id: s.id, fromAccountId: s.from_account_id, toAccountId: s.to_account_id,
+    externalName: s.external_name, amount: parseFloat(s.amount), frequency: s.frequency,
+    nextDate: s.next_date instanceof Date ? s.next_date.toISOString().slice(0, 10) : String(s.next_date).slice(0, 10),
+    active: s.active, createdAt: s.created_at };
+}
+function cardRow(c) {
+  return { id: c.id, accountId: c.account_id, masked: c.masked, expiry: c.expiry, frozen: c.frozen,
+    onlinePayments: c.online_payments !== false, atm: c.atm !== false,
+    contactless: c.contactless !== false,
+    monthlyLimit: c.monthly_limit === undefined ? 1000 : parseFloat(c.monthly_limit) };
+}
+function txRow(t) {
+  return { id: t.id, accountId: t.account_id, type: t.type, amount: parseFloat(t.amount),
+    note: t.note, counterparty: t.counterparty, category: t.category || 'Other',
+    balanceAfter: t.balance_after === null ? null : parseFloat(t.balance_after), createdAt: t.created_at };
+}
+async function summary(db) {
+  const a = await db.query('SELECT * FROM bank_accounts ORDER BY id');
+  const month = new Date().toISOString().slice(0, 7);
+  const s = await db.query(
+    `SELECT COALESCE(SUM(amount) FILTER (WHERE type IN ('deposit','transfer_in','interest','reward','loan')),0) AS inflow,
+            COALESCE(SUM(amount) FILTER (WHERE type IN ('withdraw','transfer_out','goal','payee','direct_debit','loan_repayment')),0) AS outflow
+     FROM bank_transactions WHERE to_char(created_at,'YYYY-MM')=$1`, [month]);
+  const accounts = a.rows.map(acctRow);
+  return { totalBalance: num(accounts.reduce((x, y) => x + y.balanceGBP, 0)),
+    rates: RATES, categories: CATEGORIES,
+    accountsCount: accounts.length, month,
+    monthIn: parseFloat(s.rows[0].inflow), monthOut: parseFloat(s.rows[0].outflow), accounts };
+}
+async function analytics(db) {
+  const month = new Date().toISOString().slice(0, 7);
+  const cat = await db.query(
+    `SELECT COALESCE(category,'Other') AS category, SUM(amount) AS total FROM bank_transactions
+     WHERE type IN ('withdraw','transfer_out','goal','payee','direct_debit','loan_repayment') AND to_char(created_at,'YYYY-MM')=$1
+     GROUP BY category ORDER BY total DESC`, [month]);
+  const months = [];
+  for (let i = 5; i >= 0; i--) {
+    const d = new Date(); d.setMonth(d.getMonth() - i);
+    months.push(d.toISOString().slice(0, 7));
+  }
+  const hist = await db.query(
+    `SELECT to_char(created_at,'YYYY-MM') AS m,
+       COALESCE(SUM(amount) FILTER (WHERE type IN ('deposit','transfer_in','interest','reward','loan')),0) AS inflow,
+       COALESCE(SUM(amount) FILTER (WHERE type IN ('withdraw','transfer_out','goal','payee','direct_debit','loan_repayment')),0) AS outflow
+     FROM bank_transactions WHERE to_char(created_at,'YYYY-MM') = ANY($1) GROUP BY m`, [months]);
+  const byMonth = Object.fromEntries(hist.rows.map(r => [r.m, r]));
+  return { month,
+    categoryOutflows: cat.rows.map(r => ({ category: r.category, total: parseFloat(r.total) })),
+    last6Months: months.map(m => ({ month: m,
+      in: byMonth[m] ? parseFloat(byMonth[m].inflow) : 0,
+      out: byMonth[m] ? parseFloat(byMonth[m].outflow) : 0 })) };
+}
+async function addToGoal(db, goalId, amount) {
+  return withTransaction(db, async tx => {
+    const r = await tx.query('SELECT * FROM bank_goals WHERE id=$1 FOR UPDATE', [goalId]);
+    const g = r.rows[0]; if (!g) throw err('Goal not found');
+    if (!g.account_id) throw err('Goal has no linked account');
+    const a = await lockAccount(tx, g.account_id); if (!a) throw err('Account not found');
+    if (a.frozen) throw err('Account is frozen');
+    if (parseFloat(a.balance) < amount) throw err('Insufficient balance');
+    await applyTx(tx, a, 'goal', amount, 'Savings goal: ' + g.name, '', -amount, 'Savings');
+    const upd = await tx.query('UPDATE bank_goals SET saved=saved+$1 WHERE id=$2 RETURNING *', [amount, goalId]);
+    const goal = goalRow(upd.rows[0]);
+    await notify(tx, goal.reached ? 'Savings goal reached: ' + g.name + ' 🎉'
+      : 'Added ' + amount + ' to goal ' + g.name + ' (' + goal.percent + '%)');
+    return { goal };
+  });
+}
+function advanceDate(dateStr, frequency) {
+  const d = new Date(dateStr + 'T00:00:00Z');
+  if (frequency === 'weekly') d.setUTCDate(d.getUTCDate() + 7);
+  else d.setUTCMonth(d.getUTCMonth() + 1);
+  return d.toISOString().slice(0, 10);
+}
+async function runDuePayments(db) {
+  const today = new Date().toISOString().slice(0, 10);
+  const due = await db.query(
+    'SELECT id FROM bank_scheduled WHERE active=TRUE AND next_date <= $1 ORDER BY next_date, id', [today]);
+  const results = [];
+  for (const { id } of due.rows) {
+    // One transaction per payment: lock the scheduled row, re-check it is
+    // still due (a concurrent run-due may have claimed it), move the money
+    // and advance next_date atomically -> a payment can never run twice
+    // for the same due date. As before, next_date advances even on
+    // failure (e.g. insufficient balance), so it is not retried until the
+    // next period; the SAVEPOINT undoes any partial money move first.
+    const outcome = await withTransaction(db, async tx => {
+      const r = await tx.query('SELECT * FROM bank_scheduled WHERE id=$1 FOR UPDATE', [id]);
+      const s = r.rows[0];
+      if (!s || !s.active || scheduledRow(s).nextDate > today) return null; // already claimed
+      const amount = parseFloat(s.amount);
+      let result;
+      try {
+        await withSavepoint(tx, async () => {
+          if (s.to_account_id) await transfer(tx, s.from_account_id, s.to_account_id, amount, 'Scheduled payment', 'Bills');
+          else await withdraw(tx, s.from_account_id, amount, 'Scheduled payment to ' + (s.external_name || 'external'), 'Bills');
+        });
+        await notify(tx, 'Scheduled payment of ' + amount + ' sent' +
+          (s.external_name ? ' to ' + s.external_name : ''));
+        result = { id: s.id, ok: true };
+      } catch (e) {
+        await notify(tx, 'Scheduled payment of ' + amount + ' failed: ' + e.message);
+        result = { id: s.id, ok: false, error: e.message };
+      }
+      await tx.query('UPDATE bank_scheduled SET next_date=$1 WHERE id=$2',
+        [advanceDate(scheduledRow(s).nextDate, s.frequency), s.id]);
+      return result;
+    });
+    if (outcome) results.push(outcome);
+  }
+  return { ran: results.length, results };
+}
+async function applyInterest(db, ratePercent, monthOverride) {
+  const rate = Number.isFinite(ratePercent) && ratePercent >= 0 && ratePercent <= 50 ? ratePercent : 4;
+  // Once per account per calendar month (UTC): last_interest_month is set
+  // in the same transaction as the credit, under the account row lock, so
+  // repeat/concurrent apply_interest calls in a month credit nothing more.
+  const month = /^\d{4}-\d{2}$/.test(monthOverride || '')
+    ? monthOverride : new Date().toISOString().slice(0, 7);
+  return withTransaction(db, async tx => {
+    const r = await tx.query(
+      "SELECT * FROM bank_accounts WHERE type='savings' AND frozen=FALSE AND balance>0 ORDER BY id FOR UPDATE");
+    const credited = [], skipped = [];
+    for (const a of r.rows) {
+      if ((a.last_interest_month || '') === month) {
+        skipped.push({ accountId: a.id, name: a.name, reason: 'Interest already applied for ' + month });
+        continue;
+      }
+      const amount = num(parseFloat(a.balance) * rate / 100 / 12);
+      if (amount <= 0) continue; // not marked: may credit later this month if balance grows
+      await applyTx(tx, a, 'interest', amount, 'Monthly interest at ' + rate + '% APR (demo)', '', amount, 'Income');
+      await tx.query('UPDATE bank_accounts SET last_interest_month=$1 WHERE id=$2', [month, a.id]);
+      await notify(tx, 'Interest of ' + amount + ' credited to ' + a.name);
+      credited.push({ accountId: a.id, name: a.name, amount });
+    }
+    return { rate, month, credited, skipped,
+      total: num(credited.reduce((x, y) => x + y.amount, 0)) };
+  });
+}
+
+/* --- Card details (DEMO only) --- */
+function genCardNumber() {
+  let n = '4';
+  for (let i = 0; i < 15; i++) n += Math.floor(Math.random() * 10);
+  return n;
+}
+function formatCardNumber(n) { return String(n).replace(/(\d{4})(?=\d)/g, '$1 '); }
+async function cardDetails(db, cardId) {
+  const r = await db.query('SELECT * FROM bank_cards WHERE id=$1', [cardId]);
+  let c = r.rows[0]; if (!c) throw err('Card not found');
+  if (!c.full_number || !c.cvv) {
+    const full = genCardNumber();
+    const cvv = String(Math.floor(100 + Math.random() * 900));
+    const acct = await getAccount(db, c.account_id);
+    const upd = await db.query(
+      `UPDATE bank_cards SET full_number=$1, cvv=$2, masked=$3,
+         cardholder=COALESCE(NULLIF(cardholder,''),$4),
+         billing_address=COALESCE(NULLIF(billing_address,''),$5)
+       WHERE id=$6 RETURNING *`,
+      [full, cvv, '•••• •••• •••• ' + full.slice(-4),
+       acct ? acct.name : 'Linn',
+       'Demo address — 1 Example Street, London', cardId]);
+    c = upd.rows[0];
+  }
+  const acct = await getAccount(db, c.account_id);
+  return { id: c.id, accountId: c.account_id, accountName: acct ? acct.name : '',
+    number: formatCardNumber(c.full_number), masked: c.masked,
+    expiry: c.expiry, cvv: c.cvv,
+    cardholder: c.cardholder || (acct ? acct.name : 'Linn'),
+    billingAddress: c.billing_address || 'Demo address — 1 Example Street, London',
+    sortCode: acct ? (acct.sort_code || '') : '',
+    accountNumber: acct ? acct.account_number : '',
+    frozen: c.frozen, demo: true,
+    note: 'DEMO card — not a real payment card. Do not use for real purchases.' };
+}
+
+/* --- Payees, direct debits, credit score, loans, rewards --- */
+function pointsForAmount(amount, currency) {
+  return Math.floor(Math.abs(parseFloat(amount) || 0) * (RATES[currency] || 1));
+}
+async function earnPoints(db, amount, currency, description) {
+  const points = pointsForAmount(amount, currency);
+  if (points <= 0) return 0;
+  try {
+    await withSavepoint(db, () => db.query(
+      'INSERT INTO bank_rewards(points,type,description) VALUES($1,$2,$3)',
+      [points, 'earn', String(description || 'Spending').slice(0, 120)]));
+  } catch (_) { return 0; }
+  return points;
+}
+async function rewardsBalance(db) {
+  const r = await db.query('SELECT COALESCE(SUM(points),0)::int AS pts FROM bank_rewards');
+  return r.rows[0].pts;
+}
+function rewardRow(r) {
+  return { id: r.id, points: r.points, type: r.type, description: r.description, createdAt: r.created_at };
+}
+async function getRewards(db, limit) {
+  const pts = await rewardsBalance(db);
+  const r = await db.query('SELECT * FROM bank_rewards ORDER BY id DESC LIMIT $1',
+    [Math.min(100, Math.max(1, parseInt(limit) || 30))]);
+  return { points: pts, cashbackValue: num(pts / 100),
+    rate: '1 point per £1 spent · 100 points = £1 cashback (demo)',
+    history: r.rows.map(rewardRow) };
+}
+async function redeemRewards(db, accountId, points) {
+  const pts = Math.floor(parseFloat(points));
+  if (!Number.isFinite(pts) || pts <= 0) throw err('Points must be more than 0');
+  return withTransaction(db, async tx => {
+    // Points are a single shared balance (not per-account), so serialise
+    // redeems with an advisory lock held to commit: two concurrent
+    // redeems cannot both pass the points check.
+    await tx.query('SELECT pg_advisory_xact_lock(727001)');
+    const balance = await rewardsBalance(tx);
+    if (balance < pts) throw err('Not enough points (you have ' + balance + ')');
+    const a = await lockAccount(tx, accountId); if (!a) throw err('Account not found');
+    if (a.frozen) throw err('Account is frozen');
+    const cash = num(pts / 100);
+    await tx.query('INSERT INTO bank_rewards(points,type,description) VALUES($1,$2,$3)',
+      [-pts, 'redeem', 'Redeemed for £' + cash + ' cashback']);
+    const r = await applyTx(tx, a, 'reward', cash, 'Cashback: ' + pts + ' points redeemed', '', cash, 'Income');
+    await notify(tx, 'Cashback of £' + cash + ' credited to ' + a.name + ' (' + pts + ' points)');
+    return { pointsRedeemed: pts, cashback: cash, pointsBalance: balance - pts, balance: r.balance };
+  });
+}
+function payeeRow(p) {
+  return { id: p.id, name: p.name, accountNumber: p.account_number, sortCode: p.sort_code, createdAt: p.created_at };
+}
+async function payPayee(db, payeeId, fromId, amount, note, opts) {
+  let details;
+  const r = await withTransaction(db, async tx => {
+    const pr = await tx.query('SELECT * FROM bank_payees WHERE id=$1', [payeeId]);
+    const payee = pr.rows[0]; if (!payee) throw err('Payee not found');
+    const a = await lockAccount(tx, fromId); if (!a) throw err('Account not found');
+    if (a.frozen) throw err('Account is frozen');
+    if (parseFloat(a.balance) < amount) throw err('Insufficient balance');
+    const out = await applyTx(tx, a, 'payee', amount, note || ('Payment to ' + payee.name),
+      payee.name, -amount, 'Bills');
+    const points = await earnPoints(tx, amount, a.currency, 'Payment to ' + payee.name);
+    await notify(tx, 'Paid ' + amount + ' ' + (a.currency || 'GBP') + ' to ' + payee.name +
+      (points ? ' · +' + points + ' points' : ''));
+    details = { kind: 'pay_payee', amount, currency: a.currency || 'GBP',
+      accountName: a.name, counterparty: 'to ' + payee.name,
+      balanceAfter: out.balance, note };
+    return { balance: out.balance, payee: payeeRow(payee), pointsEarned: points };
+  });
+  const email = await emailAfterMovement(db, details, opts);
+  if (email) r.email = email;
+  return r;
+}
+function directDebitRow(d) {
+  return { id: d.id, name: d.name, amount: parseFloat(d.amount),
+    fromAccountId: d.from_account_id, dayOfMonth: d.day_of_month,
+    active: d.active, lastRunMonth: d.last_run_month || '', createdAt: d.created_at };
+}
+function ddDue(dd, todayStr) {
+  if (!dd.active) return false;
+  const month = todayStr.slice(0, 7);
+  if ((dd.last_run_month || '') === month) return false;
+  const [y, m, day] = todayStr.split('-').map(Number);
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const effectiveDay = Math.min(dd.day_of_month, lastDay);
+  return day >= effectiveDay;
+}
+async function runDirectDebits(db, todayStr) {
+  const today = todayStr || new Date().toISOString().slice(0, 10);
+  const month = today.slice(0, 7);
+  const all = await db.query('SELECT id FROM bank_direct_debits WHERE active=TRUE ORDER BY day_of_month, id');
+  const results = [];
+  for (const { id } of all.rows) {
+    // One transaction per debit: lock the direct-debit row, re-check due
+    // (last_run_month) under the lock, debit + claim the month atomically
+    // -> concurrent runs cannot collect the same month twice. As before,
+    // last_run_month is set even on failure; the SAVEPOINT undoes any
+    // partial debit first.
+    const outcome = await withTransaction(db, async tx => {
+      const r = await tx.query('SELECT * FROM bank_direct_debits WHERE id=$1 FOR UPDATE', [id]);
+      const d = r.rows[0];
+      if (!d || !ddDue(d, today)) return null; // not due / already claimed
+      const amount = parseFloat(d.amount);
+      let result;
+      try {
+        const points = await withSavepoint(tx, async () => {
+          const a = await lockAccount(tx, d.from_account_id);
+          if (!a) throw err('Account not found');
+          if (a.frozen) throw err('Account is frozen');
+          if (parseFloat(a.balance) < amount) throw err('Insufficient balance');
+          await applyTx(tx, a, 'direct_debit', amount, 'Direct debit: ' + d.name, d.name, -amount, 'Bills');
+          return earnPoints(tx, amount, a.currency, 'Direct debit: ' + d.name);
+        });
+        await notify(tx, 'Direct debit ' + d.name + ' of ' + amount + ' paid' +
+          (points ? ' · +' + points + ' points' : ''));
+        result = { id: d.id, name: d.name, ok: true, pointsEarned: points };
+      } catch (e) {
+        await notify(tx, 'Direct debit ' + d.name + ' of ' + amount + ' failed: ' + e.message);
+        result = { id: d.id, name: d.name, ok: false, error: e.message };
+      }
+      await tx.query('UPDATE bank_direct_debits SET last_run_month=$1 WHERE id=$2', [month, d.id]);
+      return result;
+    });
+    if (outcome) results.push(outcome);
+  }
+  return { ran: results.length, results };
+}
+function scoreBand(score) {
+  return score >= 800 ? 'Excellent' : score >= 670 ? 'Good' : score >= 580 ? 'Fair'
+    : score >= 450 ? 'Poor' : 'Very poor';
+}
+function computeScoreFromStats(st) {
+  const factors = [];
+  const add = (label, points, detail) => factors.push({ label, points: Math.round(points), detail });
+  add('Base score', 450, 'Starting point for every demo profile');
+  add('Accounts held', Math.min(st.accountsCount, 4) * 25, st.accountsCount + ' account(s)');
+  const balPts = st.totalBalanceGBP >= 10000 ? 150 : st.totalBalanceGBP >= 1000 ? 100
+    : st.totalBalanceGBP >= 100 ? 50 : st.totalBalanceGBP > 0 ? 20 : 0;
+  add('Total balance', balPts, '£' + num(st.totalBalanceGBP) + ' across accounts (GBP)');
+  if (st.goalsCount > 0)
+    add('Savings goals progress', st.goalsAvgPercent, st.goalsCount + ' goal(s), average ' +
+      Math.round(st.goalsAvgPercent) + '% funded');
+  add('Regular payments set up', Math.min(st.regularPayments, 4) * 15,
+    st.regularPayments + ' scheduled payment(s)/direct debit(s)');
+  if (st.failedPayments > 0)
+    add('Failed payments', -Math.min(st.failedPayments * 20, 100),
+      st.failedPayments + ' failed payment notification(s)');
+  add('Account history', Math.min(st.oldestAccountDays, 365) / 365 * 80,
+    st.oldestAccountDays + ' day(s) since first account');
+  add('Activity', Math.min(st.transactionCount, 50), st.transactionCount + ' transaction(s)');
+  if (st.activeLoans > 0)
+    add('Outstanding loans', -Math.min(st.activeLoans * 30, 90), st.activeLoans + ' active loan(s)');
+  if (st.repaidLoans > 0)
+    add('Loans repaid', Math.min(st.repaidLoans * 40, 80), st.repaidLoans + ' loan(s) fully repaid');
+  const score = Math.max(0, Math.min(999,
+    Math.round(factors.reduce((x, f) => x + f.points, 0))));
+  return { score, band: scoreBand(score), factors };
+}
+async function creditScore(db) {
+  const sum = await summary(db);
+  const goals = await db.query('SELECT * FROM bank_goals');
+  const goalRows = goals.rows.map(goalRow);
+  const sched = await db.query('SELECT COUNT(*)::int AS n FROM bank_scheduled WHERE active=TRUE');
+  const dds = await db.query('SELECT COUNT(*)::int AS n FROM bank_direct_debits WHERE active=TRUE');
+  const failed = await db.query(
+    "SELECT COUNT(*)::int AS n FROM bank_notifications WHERE message LIKE '%failed%'");
+  const tx = await db.query('SELECT COUNT(*)::int AS n FROM bank_transactions');
+  const loans = await db.query('SELECT status, COUNT(*)::int AS n FROM bank_loans GROUP BY status');
+  const loanCount = st => (loans.rows.find(r => r.status === st) || { n: 0 }).n;
+  const oldest = sum.accounts.reduce((min, a) =>
+    a.createdAt && (!min || new Date(a.createdAt) < min) ? new Date(a.createdAt) : min, null);
+  const result = computeScoreFromStats({
+    accountsCount: sum.accountsCount, totalBalanceGBP: sum.totalBalance,
+    goalsCount: goalRows.length,
+    goalsAvgPercent: goalRows.length
+      ? goalRows.reduce((x, g) => x + g.percent, 0) / goalRows.length : 0,
+    regularPayments: sched.rows[0].n + dds.rows[0].n,
+    failedPayments: failed.rows[0].n,
+    oldestAccountDays: oldest ? Math.max(0, Math.floor((Date.now() - oldest) / 86400000)) : 0,
+    transactionCount: tx.rows[0].n,
+    activeLoans: loanCount('active'), repaidLoans: loanCount('repaid'),
+  });
+  try {
+    await withSavepoint(db, () => db.query(
+      `INSERT INTO bank_credit_history(score,band,snapshot_date) VALUES($1,$2,CURRENT_DATE)
+       ON CONFLICT (snapshot_date) DO NOTHING`, [result.score, result.band]));
+  } catch (_) {}
+  const hist = await db.query(
+    'SELECT score, band, snapshot_date FROM bank_credit_history ORDER BY snapshot_date DESC LIMIT 30');
+  result.history = hist.rows.map(h => ({ score: h.score, band: h.band,
+    date: h.snapshot_date instanceof Date ? h.snapshot_date.toISOString().slice(0, 10)
+      : String(h.snapshot_date).slice(0, 10) })).reverse();
+  result.note = 'Demo credit score (0–999) from app behaviour — not a real credit score.';
+  return result;
+}
+function loanRow(l) {
+  const monthly = parseFloat(l.monthly_payment), outstanding = parseFloat(l.outstanding);
+  return { id: l.id, accountId: l.account_id, amount: parseFloat(l.amount),
+    termMonths: l.term_months, purpose: l.purpose, apr: parseFloat(l.apr),
+    monthlyPayment: monthly, outstanding, repaid: parseFloat(l.repaid || 0),
+    totalRepayable: num(monthly * l.term_months),
+    paymentsRemaining: monthly > 0 ? Math.ceil(outstanding / monthly) : 0,
+    status: l.status, reason: l.reason, createdAt: l.created_at };
+}
+function loanDecision(score, amount, totalBalanceGBP) {
+  if (score < 580)
+    return { approved: false, reason: 'Credit score ' + score + ' is below the 580 minimum (demo).' };
+  const limit = Math.max(500, totalBalanceGBP * 2);
+  if (amount > limit)
+    return { approved: false, reason: 'Amount exceeds your demo limit of £' + num(limit) +
+      ' (based on total balance).' };
+  const apr = score >= 800 ? 5.9 : score >= 670 ? 9.9 : 14.9;
+  return { approved: true, apr, reason: 'Approved based on credit score ' + score + ' (demo).' };
+}
+async function applyLoan(db, accountId, amount, termMonths, purpose) {
+  const term = Math.floor(parseFloat(termMonths));
+  if (!Number.isFinite(term) || term < 1 || term > 60) throw err('Term must be 1–60 months');
+  return withTransaction(db, async tx => {
+    await tx.query('SELECT pg_advisory_xact_lock(727002)');
+    const a = await lockAccount(tx, accountId); if (!a) throw err('Account not found');
+    if (a.frozen) throw err('Account is frozen');
+    const cs = await creditScore(tx);
+    const sum = await summary(tx);
+    const decision = loanDecision(cs.score, amount, sum.totalBalance);
+    let monthly = 0, outstanding = 0, status = 'rejected';
+    if (decision.approved) {
+      const r = decision.apr / 100 / 12;
+      monthly = num(amount * r / (1 - Math.pow(1 + r, -term)));
+      outstanding = num(monthly * term);
+      status = 'active';
+    }
+    const ins = await tx.query(
+      `INSERT INTO bank_loans(account_id,amount,term_months,purpose,apr,monthly_payment,outstanding,status,reason)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+      [a.id, amount, term, String(purpose || '').slice(0, 120),
+       decision.apr || 0, monthly, outstanding, status, decision.reason]);
+    const loan = loanRow(ins.rows[0]);
+    if (decision.approved) {
+      await applyTx(tx, a, 'loan', amount, 'Loan approved: ' + (purpose || 'personal loan'),
+        '', amount, 'Income');
+      await notify(tx, 'Loan of £' + amount + ' approved and paid into ' + a.name +
+        ' · £' + monthly + '/month for ' + term + ' months');
+    } else {
+      await notify(tx, 'Loan application for £' + amount + ' declined: ' + decision.reason);
+    }
+    return { loan, creditScore: cs.score };
+  });
+}
+async function repayLoan(db, loanId, amount) {
+  return withTransaction(db, async tx => {
+    // Lock loan row then account row: concurrent repayments serialise, so
+    // outstanding/balance are re-read fresh and can't be over-repaid.
+    const r = await tx.query('SELECT * FROM bank_loans WHERE id=$1 FOR UPDATE', [loanId]);
+    const loan = r.rows[0]; if (!loan) throw err('Loan not found');
+    if (loan.status !== 'active') throw err('Loan is not active');
+    const outstanding = parseFloat(loan.outstanding);
+    const pay = Math.min(amount, outstanding);
+    const a = await lockAccount(tx, loan.account_id); if (!a) throw err('Account not found');
+    if (a.frozen) throw err('Account is frozen');
+    if (parseFloat(a.balance) < pay) throw err('Insufficient balance');
+    await applyTx(tx, a, 'loan_repayment', pay, 'Loan repayment', '', -pay, 'Bills');
+    const newOutstanding = num(outstanding - pay);
+    const upd = await tx.query(
+      'UPDATE bank_loans SET outstanding=$1, repaid=repaid+$2, status=$3 WHERE id=$4 RETURNING *',
+      [newOutstanding, pay, newOutstanding <= 0 ? 'repaid' : 'active', loanId]);
+    const points = await earnPoints(tx, pay, a.currency, 'Loan repayment');
+    await notify(tx, newOutstanding <= 0
+      ? 'Loan fully repaid 🎉' : 'Loan repayment of £' + pay + ' · £' + newOutstanding + ' remaining');
+    return { loan: loanRow(upd.rows[0]), paid: pay, pointsEarned: points };
+  });
+}
+
+module.exports = { getPool, passwordMatches, ensure, validAmount, num, getAccount,
+  withTransaction, withSavepoint, lockAccount, lockAccounts,
+  deposit, withdraw, transfer, acctRow, txRow, summary, err, notify, analytics,
+  addToGoal, runDuePayments, applyInterest, goalRow, scheduledRow, cardRow,
+  cleanCategory, cleanCurrency, RATES, CATEGORIES, advanceDate,
+  payeeRow, payPayee, directDebitRow, ddDue, runDirectDebits,
+  creditScore, computeScoreFromStats, scoreBand,
+  loanRow, loanDecision, applyLoan, repayLoan,
+  getRewards, redeemRewards, earnPoints, pointsForAmount, rewardsBalance,
+  cardDetails, genCardNumber, formatCardNumber, genSortCode,
+  integrationsStatus, stripSecrets, transactionEmailContent,
+  sendNotificationEmail, notifyByEmail, emailQueueStats };

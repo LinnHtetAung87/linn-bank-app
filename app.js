@@ -1,0 +1,617 @@
+'use strict';
+const $ = id => document.getElementById(id);
+let state = { accounts: [], transactions: [], cards: [], goals: [], scheduled: [], notifications: [], analytics: null, payees: [], directDebits: [], loans: [], creditScore: null, rewards: null, integrations: null, emailQueue: null };
+const gbp = n => '£' + Number(n).toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const SYMBOLS = { GBP: '£', USD: '$', EUR: '€' };
+const RATES = { GBP: 1, USD: 0.79, EUR: 0.85 };
+const money = (n, cur) => (SYMBOLS[cur] || '£') + Number(n).toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const INFLOW = ['deposit', 'transfer_in', 'interest', 'reward', 'loan'];
+function toast(msg) { const t = $('toast'); t.textContent = msg; t.hidden = false; setTimeout(() => t.hidden = true, 2600); }
+function pw() { return sessionStorage.getItem('bankPw') || ''; }
+async function api(method, payload) {
+  const r = await fetch('/api/bank', { method,
+    headers: { 'Content-Type': 'application/json', 'x-admin-password': pw() },
+    body: payload ? JSON.stringify(payload) : undefined });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || 'Request failed');
+  return d;
+}
+function el(tag, text, cls) { const e = document.createElement(tag); if (text) e.textContent = text; if (cls) e.className = cls; return e; }
+function accountName(id) { const a = state.accounts.find(x => x.id === id); return a ? a.name : 'Account ' + id; }
+
+async function load() {
+  state = await api('GET');
+  $('totalBalance').textContent = gbp(state.totalBalance);
+  $('accountsCount').textContent = state.accountsCount;
+  $('monthIn').textContent = gbp(state.monthIn);
+  $('monthOut').textContent = gbp(state.monthOut);
+  renderAccounts(); renderCards(); renderTx(); fillSelects();
+  renderGoals(); renderScheduled(); renderNotifications(); renderAnalytics();
+  renderPayees(); renderDirectDebits(); renderLoans(); renderCreditScore(); renderRewards();
+  renderIntegrations();
+}
+function renderIntegrations() {
+  const i = state.integrations || {};
+  const q = state.emailQueue || {};
+  const queued = q.queued ?? i.emailQueueQueued ?? 0;
+  const sent = q.sent ?? i.emailQueueSent ?? 0;
+  $('emailStatus').textContent = i.emailConfigured
+    ? 'Resend email: configured ✓ — deposit, withdrawal, transfer and payee payment notifications are emailed.'
+    : 'Resend email: not configured — notifications are queued (set RESEND_API_KEY + EMAIL_FROM + NOTIFY_EMAIL to send).';
+  $('emailQueueStatus').textContent =
+    'Email queue: ' + queued + ' queued · ' + sent + ' sent.';
+  $('stripeStatus').textContent =
+    'Stripe: not applicable — demo bank, no real money.';
+}
+function fillSelects() {
+  for (const id of ['fromAccount', 'toAccount', 'cardAccount', 'goalAccount', 'schedFrom', 'payeeFrom', 'ddFrom', 'loanAccount', 'redeemAccount']) {
+    const s = $(id), keep = s.value; s.textContent = '';
+    for (const a of state.accounts) { const o = el('option', a.name + ' (' + money(a.balance, a.currency) + ')'); o.value = a.id; s.appendChild(o); }
+    if (keep) s.value = keep;
+  }
+  const st = $('schedTo'), keepSt = st.value; st.textContent = '';
+  const ext = el('option', 'External payee…'); ext.value = ''; st.appendChild(ext);
+  for (const a of state.accounts) { const o = el('option', a.name); o.value = a.id; st.appendChild(o); }
+  st.value = keepSt;
+  const t = $('txAccount'), keep = t.value; t.textContent = '';
+  const all = el('option', 'All accounts'); all.value = ''; t.appendChild(all);
+  for (const a of state.accounts) { const o = el('option', a.name); o.value = a.id; t.appendChild(o); }
+  t.value = keep;
+}
+function renderAccounts() {
+  const box = $('accountsList'); box.textContent = '';
+  if (!state.accounts.length) { box.appendChild(el('p', 'No accounts yet — open one below or load demo data.', 'muted')); return; }
+  const max = Math.max(...state.accounts.map(a => a.balanceGBP ?? a.balance), 1);
+  for (const a of state.accounts) {
+    const d = el('div', '', 'account');
+    const top = el('div', '', 'row between');
+    top.appendChild(el('strong', a.name + (a.frozen ? ' ❄ frozen' : '')));
+    top.appendChild(el('span', money(a.balance, a.currency), 'bal'));
+    d.appendChild(top);
+    d.appendChild(el('div', a.type + ' · ' + (a.currency || 'GBP') +
+      ' · Sort code ' + (a.sortCode || '—') + ' · Account ' + a.accountNumber +
+      (a.currency && a.currency !== 'GBP' ? ' · ≈ ' + gbp(a.balanceGBP) : '') +
+      (a.type === 'savings' ? ' · projected interest ' + money(a.projectedYearlyInterest || 0, a.currency) + '/yr at 4%' : ''), 'muted'));
+    const bar = el('div', '', 'bar'), fill = el('i'); fill.style.width = Math.max(2, (a.balanceGBP ?? a.balance) / max * 100) + '%';
+    bar.appendChild(fill); d.appendChild(bar);
+    const row = el('div', '', 'row');
+    const freeze = el('button', a.frozen ? 'Unfreeze' : 'Freeze', 'ghost small');
+    freeze.onclick = async () => { await api('POST', { action: 'toggle_freeze', id: a.id }); load(); };
+    const del = el('button', 'Delete', 'ghost small');
+    del.onclick = async () => {
+      if (!confirm('Delete account "' + a.name + '"? Balance must be 0.')) return;
+      try { await api('POST', { action: 'delete_account', id: a.id }); toast('Account deleted'); load(); }
+      catch (e) { toast(e.message); }
+    };
+    const copySort = el('button', 'Copy sort code', 'ghost small');
+    copySort.onclick = () => copyText(a.sortCode || '', 'Sort code');
+    const copyAcct = el('button', 'Copy account no.', 'ghost small');
+    copyAcct.onclick = () => copyText(a.accountNumber || '', 'Account number');
+    row.append(freeze, del, copySort, copyAcct); d.appendChild(row);
+    box.appendChild(d);
+  }
+}
+function renderCards() {
+  const box = $('cardsList'); box.textContent = '';
+  if (!state.cards.length) box.appendChild(el('p', 'No virtual cards yet.', 'muted'));
+  for (const c of state.cards) {
+    const d = el('div', '', 'vcard');
+    d.appendChild(el('div', 'Linn Bank · DEMO' + (c.frozen ? ' · FROZEN' : '')));
+    d.appendChild(el('div', c.masked, 'num'));
+    d.appendChild(el('div', accountName(c.accountId) + ' · Expires ' + c.expiry));
+    const b = el('button', c.frozen ? 'Unfreeze card' : 'Freeze card', 'ghost small');
+    b.onclick = async () => { await api('POST', { action: 'toggle_card', id: c.id }); load(); };
+    const viewBtn = el('button', 'View details', 'ghost small');
+    viewBtn.onclick = () => showCardDetails(c.id);
+    const btnRow = el('div', '', 'row'); btnRow.append(viewBtn, b);
+    d.appendChild(btnRow);
+    const controls = el('div', '', 'card-controls');
+    for (const [key, label] of [['onlinePayments', 'Online payments'], ['atm', 'ATM'], ['contactless', 'Contactless']]) {
+      const row = el('label', '', 'toggle-row');
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = c[key] !== false;
+      cb.onchange = async () => {
+        const payload = { action: 'update_card_controls', id: c.id }; payload[key] = cb.checked;
+        try { await api('POST', payload); toast(label + (cb.checked ? ' on' : ' off')); load(); }
+        catch (e) { toast(e.message); load(); }
+      };
+      row.append(cb, el('span', label)); controls.appendChild(row);
+    }
+    const limitRow = el('div', '', 'row');
+    const limitInput = document.createElement('input');
+    limitInput.type = 'number'; limitInput.min = '0'; limitInput.step = '1';
+    limitInput.value = c.monthlyLimit ?? 1000; limitInput.className = 'limit-input';
+    limitInput.setAttribute('aria-label', 'Monthly limit');
+    const limitBtn = el('button', 'Set monthly limit', 'ghost small');
+    limitBtn.onclick = async () => {
+      try { await api('POST', { action: 'update_card_controls', id: c.id, monthlyLimit: limitInput.value });
+        toast('Monthly limit set'); load(); } catch (e) { toast(e.message); }
+    };
+    limitRow.append(el('span', 'Monthly limit'), limitInput, limitBtn);
+    controls.appendChild(limitRow);
+    d.appendChild(controls); box.appendChild(d);
+  }
+}
+function renderTx() {
+  const q = $('txSearch').value.toLowerCase(), type = $('txFilter').value, acct = $('txAccount').value;
+  const list = state.transactions.filter(t =>
+    (!type || t.type === type) && (!acct || String(t.accountId) === acct) &&
+    (!q || (t.note + ' ' + t.counterparty + ' ' + accountName(t.accountId)).toLowerCase().includes(q)));
+  const inflow = list.filter(t => INFLOW.includes(t.type)).reduce((s, t) => s + t.amount, 0);
+  const outflow = list.filter(t => !INFLOW.includes(t.type)).reduce((s, t) => s + t.amount, 0);
+  $('statementLine').textContent = 'Showing ' + list.length + ' transactions · In ' + gbp(inflow) + ' · Out ' + gbp(outflow);
+  const box = $('txList'); box.textContent = '';
+  if (!list.length) box.appendChild(el('p', 'No transactions.', 'muted'));
+  const icons = { deposit: '↓', withdraw: '↑', transfer_in: '⇄', transfer_out: '⇄', interest: '%', goal: '◎', payee: '👤', direct_debit: '↻', loan: '£', loan_repayment: '↩', reward: '★' };
+  for (const t of list.slice(0, 100)) {
+    const d = el('div', '', 'tx');
+    const inflowTx = INFLOW.includes(t.type);
+    d.appendChild(el('span', icons[t.type] || '•', 'tx-icon ' + (inflowTx ? 'in' : 'out')));
+    const left = el('div', '', 'tx-main');
+    left.appendChild(el('div', t.type.replace('_', ' ') + ' · ' + accountName(t.accountId) +
+      (t.category ? ' · ' + t.category : '') +
+      (t.counterparty ? ' · ' + t.counterparty : '') + (t.note ? ' · ' + t.note : '')));
+    left.appendChild(el('div', new Date(t.createdAt).toLocaleString('en-GB'), 'muted'));
+    const sign = INFLOW.includes(t.type) ? '+' : '−';
+    d.append(left, el('strong', sign + gbp(t.amount), sign === '+' ? 'green' : 'red'));
+    box.appendChild(d);
+  }
+}
+$('moveKind').onchange = () => { $('toAccount').hidden = $('moveKind').value !== 'transfer'; };
+$('loginBtn').onclick = async () => {
+  sessionStorage.setItem('bankPw', $('passwordInput').value);
+  try { await load(); $('loginView').hidden = true; $('appView').hidden = false; $('logoutBtn').hidden = false; $('bellBtn').hidden = false; }
+  catch (e) { $('loginError').textContent = 'Wrong password.'; sessionStorage.removeItem('bankPw'); }
+};
+$('logoutBtn').onclick = () => { sessionStorage.removeItem('bankPw'); location.reload(); };
+$('createAccountBtn').onclick = async () => {
+  try {
+    await api('POST', { action: 'create_account', name: $('newName').value,
+      type: $('newType').value, currency: $('newCurrency').value, openingBalance: $('newOpening').value });
+    $('newName').value = ''; $('newOpening').value = ''; toast('Account opened'); load();
+  } catch (e) { toast(e.message); }
+};
+$('seedBtn').onclick = async () => {
+  const d = await api('POST', { action: 'seed' });
+  toast(d.seeded ? 'Demo data loaded' : 'Accounts already exist'); load();
+};
+$('moveBtn').onclick = async () => {
+  $('moveError').textContent = '';
+  const kind = $('moveKind').value, amount = $('moveAmount').value, note = $('moveNote').value, category = $('moveCategory').value;
+  try {
+    if (kind === 'transfer')
+      await api('POST', { action: 'transfer', fromId: $('fromAccount').value, toId: $('toAccount').value, amount, note, category });
+    else
+      await api('POST', { action: kind, accountId: $('fromAccount').value, amount, note, category });
+    $('moveAmount').value = ''; $('moveNote').value = ''; toast('Done'); load();
+  } catch (e) { $('moveError').textContent = e.message; }
+};
+$('issueCardBtn').onclick = async () => {
+  try { await api('POST', { action: 'issue_card', accountId: $('cardAccount').value }); toast('Card issued (demo)'); load(); }
+  catch (e) { toast(e.message); }
+};
+$('loanBtn').onclick = () => {
+  const P = parseFloat($('loanAmount').value), annual = parseFloat($('loanRate').value),
+    years = parseFloat($('loanYears').value);
+  if (!(P > 0) || !(annual >= 0) || !(years > 0)) { $('loanResult').textContent = 'Enter valid numbers.'; return; }
+  const r = annual / 100 / 12, n = Math.round(years * 12);
+  const monthly = r === 0 ? P / n : P * r / (1 - Math.pow(1 + r, -n));
+  $('loanResult').textContent = 'Monthly payment ' + gbp(monthly) + ' · Total repaid ' +
+    gbp(monthly * n) + ' · Total interest ' + gbp(monthly * n - P);
+};
+for (const id of ['txSearch', 'txFilter', 'txAccount']) $(id).addEventListener('input', renderTx);
+
+/* Zable-style shell: greeting, bottom-nav tabs, quick actions */
+(function () {
+  const h = new Date().getHours();
+  $('greeting').textContent = h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+})();
+function showTab(name) {
+  for (const p of document.querySelectorAll('.tab-panel')) p.hidden = p.id !== 'panel-' + name;
+  for (const b of document.querySelectorAll('.nav-btn')) b.classList.toggle('active', b.dataset.tab === name);
+  window.scrollTo(0, 0);
+}
+for (const b of document.querySelectorAll('.nav-btn')) b.onclick = () => showTab(b.dataset.tab);
+function quickMove(kind) {
+  $('moveKind').value = kind;
+  $('moveKind').onchange();
+  showTab('payments');
+}
+$('qaDeposit').onclick = () => quickMove('deposit');
+$('qaWithdraw').onclick = () => quickMove('withdraw');
+$('qaTransfer').onclick = () => quickMove('transfer');
+$('qaCards').onclick = () => showTab('cards');
+
+
+/* --- Goals, scheduled, notifications, analytics, interest, converter, export --- */
+function renderGoals() {
+  const box = $('goalsList'); box.textContent = '';
+  if (!state.goals.length) box.appendChild(el('p', 'No savings goals yet.', 'muted'));
+  for (const g of state.goals) {
+    const d = el('div', '', 'account');
+    const top = el('div', '', 'row between');
+    top.appendChild(el('strong', g.name + (g.reached ? ' 🎉 reached' : '')));
+    top.appendChild(el('span', gbp(g.saved) + ' / ' + gbp(g.target), 'bal'));
+    d.appendChild(top);
+    d.appendChild(el('div', g.percent + '% · from ' + accountName(g.accountId), 'muted'));
+    const bar = el('div', '', 'bar'), fill = el('i'); fill.style.width = Math.max(2, g.percent) + '%';
+    bar.appendChild(fill); d.appendChild(bar);
+    const row = el('div', '', 'row');
+    const amt = document.createElement('input');
+    amt.type = 'number'; amt.min = '0'; amt.step = '0.01'; amt.placeholder = 'Add amount';
+    amt.className = 'limit-input';
+    const add = el('button', 'Add money', 'ghost small');
+    add.onclick = async () => {
+      try { await api('POST', { action: 'add_to_goal', goalId: g.id, amount: amt.value });
+        toast('Added to goal'); load(); } catch (e) { toast(e.message); }
+    };
+    const del = el('button', 'Delete', 'ghost small');
+    del.onclick = async () => {
+      if (!confirm('Delete goal "' + g.name + '"?')) return;
+      await api('POST', { action: 'delete_goal', id: g.id }); toast('Goal deleted'); load();
+    };
+    row.append(amt, add, del); d.appendChild(row); box.appendChild(d);
+  }
+}
+function renderScheduled() {
+  const box = $('scheduledList'); box.textContent = '';
+  const list = state.scheduled || [];
+  if (!list.length) box.appendChild(el('p', 'No scheduled payments.', 'muted'));
+  for (const s of list) {
+    const d = el('div', '', 'tx');
+    d.appendChild(el('span', '◷', 'tx-icon'));
+    const left = el('div', '', 'tx-main');
+    left.appendChild(el('div', accountName(s.fromAccountId) + ' → ' +
+      (s.toAccountId ? accountName(s.toAccountId) : s.externalName) +
+      ' · ' + s.frequency + (s.active ? '' : ' · cancelled')));
+    left.appendChild(el('div', 'Next: ' + s.nextDate, 'muted'));
+    d.append(left, el('strong', gbp(s.amount)));
+    if (s.active) {
+      const cancel = el('button', 'Cancel', 'ghost small');
+      cancel.onclick = async () => {
+        await api('POST', { action: 'cancel_scheduled', id: s.id });
+        toast('Scheduled payment cancelled'); load();
+      };
+      d.appendChild(cancel);
+    }
+    box.appendChild(d);
+  }
+}
+function renderNotifications() {
+  const unread = state.unreadNotifications || 0;
+  const badge = $('bellBadge');
+  badge.hidden = unread === 0; badge.textContent = unread;
+  const box = $('notificationsList'); box.textContent = '';
+  if (!state.notifications.length) box.appendChild(el('p', 'No notifications.', 'muted'));
+  for (const n of state.notifications) {
+    const d = el('div', '', 'tx' + (n.isRead ? '' : ' unread'));
+    d.appendChild(el('span', '🔔', 'tx-icon'));
+    const left = el('div', '', 'tx-main');
+    left.appendChild(el('div', n.message));
+    left.appendChild(el('div', new Date(n.createdAt).toLocaleString('en-GB'), 'muted'));
+    d.appendChild(left); box.appendChild(d);
+  }
+}
+function chartBars(box, rows) {
+  box.textContent = '';
+  if (!rows.length) { box.appendChild(el('p', 'No data yet.', 'muted')); return; }
+  const max = Math.max(...rows.map(r => r.value), 1);
+  for (const r of rows) {
+    const row = el('div', '', 'chart-row');
+    row.appendChild(el('span', r.label, 'chart-label'));
+    const bar = el('div', '', 'bar chart-bar'), fill = el('i');
+    fill.style.width = Math.max(2, r.value / max * 100) + '%';
+    if (r.cls) fill.className = r.cls;
+    bar.appendChild(fill); row.appendChild(bar);
+    row.appendChild(el('strong', r.text, 'chart-value'));
+    box.appendChild(row);
+  }
+}
+function renderAnalytics() {
+  const a = state.analytics;
+  if (!a) return;
+  chartBars($('categoryChart'), a.categoryOutflows.map(c =>
+    ({ label: c.category, value: c.total, text: gbp(c.total) })));
+  const rows = [];
+  for (const m of a.last6Months) {
+    rows.push({ label: m.month + ' in', value: m.in, text: gbp(m.in), cls: 'fill-in' });
+    rows.push({ label: m.month + ' out', value: m.out, text: gbp(m.out), cls: 'fill-out' });
+  }
+  chartBars($('monthsChart'), rows);
+}
+$('bellBtn').onclick = () => {
+  showTab('home');
+  $('notificationsCard').hidden = !$('notificationsCard').hidden;
+};
+$('markReadBtn').onclick = async () => {
+  await api('POST', { action: 'mark_notifications_read' }); load();
+};
+$('createGoalBtn').onclick = async () => {
+  try {
+    await api('POST', { action: 'create_goal', name: $('goalName').value,
+      target: $('goalTarget').value, accountId: $('goalAccount').value });
+    $('goalName').value = ''; $('goalTarget').value = ''; toast('Goal created'); load();
+  } catch (e) { toast(e.message); }
+};
+$('createScheduledBtn').onclick = async () => {
+  $('schedError').textContent = '';
+  try {
+    await api('POST', { action: 'create_scheduled', fromAccountId: $('schedFrom').value,
+      toAccountId: $('schedTo').value || null, externalName: $('schedExternal').value,
+      amount: $('schedAmount').value, frequency: $('schedFrequency').value,
+      nextDate: $('schedDate').value });
+    toast('Payment scheduled'); load();
+  } catch (e) { $('schedError').textContent = e.message; }
+};
+$('runDueBtn').onclick = async () => {
+  try {
+    const d = await api('POST', { action: 'run_due' });
+    toast(d.ran ? 'Ran ' + d.ran + ' due payment(s)' : 'No payments due'); load();
+  } catch (e) { toast(e.message); }
+};
+$('applyInterestBtn').onclick = async () => {
+  try {
+    const d = await api('POST', { action: 'apply_interest', rate: $('interestRate').value });
+    $('interestResult').textContent = d.credited.length
+      ? 'Credited ' + gbp(d.total) + ' interest to ' + d.credited.length + ' savings account(s) at ' + d.rate + '% APR.'
+      : (d.skipped && d.skipped.length
+        ? 'Interest already applied for ' + (d.month || 'this month') + ' — nothing more to credit.'
+        : 'No savings balance to credit interest on.');
+    load();
+  } catch (e) { toast(e.message); }
+};
+$('convertBtn').onclick = () => {
+  const amount = parseFloat($('convAmount').value);
+  const from = $('convFrom').value, to = $('convTo').value;
+  if (!(amount >= 0)) { $('convResult').textContent = 'Enter a valid amount.'; return; }
+  const converted = amount * RATES[from] / RATES[to];
+  $('convResult').textContent = money(amount, from) + ' = ' + money(converted, to) + ' (demo rate)';
+};
+function csvCell(v) { return '"' + String(v ?? '').replace(/"/g, '""') + '"'; }
+$('exportCsvBtn').onclick = () => {
+  const lines = [['Date', 'Account', 'Type', 'Category', 'Note', 'Counterparty', 'Amount', 'Balance after'].join(',')];
+  for (const t of state.transactions) {
+    lines.push([new Date(t.createdAt).toISOString(), accountName(t.accountId), t.type,
+      t.category || 'Other', t.note, t.counterparty,
+      (INFLOW.includes(t.type) ? t.amount : -t.amount), t.balanceAfter ?? '']
+      .map(csvCell).join(','));
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'linn-bank-statement.csv';
+  a.click(); URL.revokeObjectURL(a.href);
+  toast('Statement CSV downloaded');
+};
+$('printStatementBtn').onclick = () => {
+  const box = $('printStatement'); box.textContent = '';
+  box.appendChild(el('h2', 'Linn Bank — Statement (DEMO)'));
+  box.appendChild(el('p', 'Generated ' + new Date().toLocaleString('en-GB') +
+    ' · Total balance ' + gbp(state.totalBalance) + ' (GBP, demo rates)'));
+  for (const a of state.accounts)
+    box.appendChild(el('p', a.name + ' (' + a.accountNumber + '): ' + money(a.balance, a.currency)));
+  for (const t of state.transactions) {
+    box.appendChild(el('p', new Date(t.createdAt).toLocaleDateString('en-GB') + ' · ' +
+      accountName(t.accountId) + ' · ' + t.type.replace('_', ' ') + ' · ' +
+      (t.category || 'Other') + (t.note ? ' · ' + t.note : '') + ' · ' +
+      (INFLOW.includes(t.type) ? '+' : '−') + gbp(t.amount)));
+  }
+  window.print();
+};
+
+
+/* --- Payees, direct debits, credit score, loans, rewards, card details --- */
+let currentCardDetails = null;
+async function copyText(text, label) {
+  try { await navigator.clipboard.writeText(text); toast(label + ' copied'); }
+  catch (_) { toast('Copy failed — select and copy manually'); }
+}
+async function showCardDetails(id) {
+  try {
+    const d = await api('POST', { action: 'get_card_details', id });
+    currentCardDetails = d.card;
+    $('cdNumber').textContent = d.card.number;
+    $('cdExpiry').textContent = d.card.expiry;
+    $('cdCvv').textContent = d.card.cvv;
+    $('cdHolder').textContent = d.card.cardholder;
+    $('cdAddress').textContent = d.card.billingAddress;
+    $('cdAccount').textContent = d.card.accountName + (d.card.frozen ? ' · FROZEN' : '');
+    $('cdSortCode').textContent = d.card.sortCode || '—';
+    $('cdAccountNumber').textContent = d.card.accountNumber || '—';
+    $('cardDetailsNote').textContent = d.card.note;
+    $('cardDetails').hidden = false;
+    $('cardDetails').scrollIntoView({ behavior: 'smooth' });
+    load();
+  } catch (e) { toast(e.message); }
+}
+$('closeCardDetailsBtn').onclick = () => { $('cardDetails').hidden = true; currentCardDetails = null; };
+$('copyNumberBtn').onclick = () => {
+  if (currentCardDetails) copyText(currentCardDetails.number.replace(/\s/g, ''), 'Card number');
+};
+$('copyCvvBtn').onclick = () => {
+  if (currentCardDetails) copyText(currentCardDetails.cvv, 'CVV');
+};
+$('copySortCodeBtn').onclick = () => {
+  if (currentCardDetails) copyText(currentCardDetails.sortCode || '', 'Sort code');
+};
+$('copyAccountNumberBtn').onclick = () => {
+  if (currentCardDetails) copyText(currentCardDetails.accountNumber || '', 'Account number');
+};
+function renderPayees() {
+  const box = $('payeesList'); box.textContent = '';
+  const list = state.payees || [];
+  if (!list.length) box.appendChild(el('p', 'No saved payees yet.', 'muted'));
+  for (const p of list) {
+    const d = el('div', '', 'tx');
+    d.appendChild(el('span', '👤', 'tx-icon'));
+    const left = el('div', '', 'tx-main');
+    left.appendChild(el('div', p.name));
+    left.appendChild(el('div', (p.sortCode ? p.sortCode + ' · ' : '') +
+      (p.accountNumber || 'No account number'), 'muted'));
+    d.appendChild(left);
+    const del = el('button', 'Delete', 'ghost small');
+    del.onclick = async () => {
+      if (!confirm('Delete payee "' + p.name + '"?')) return;
+      await api('POST', { action: 'delete_payee', id: p.id }); toast('Payee deleted'); load();
+    };
+    d.appendChild(del); box.appendChild(d);
+  }
+  const sel = $('payPayeeSelect'), keep = sel.value; sel.textContent = '';
+  for (const p of list) { const o = el('option', p.name); o.value = p.id; sel.appendChild(o); }
+  if (keep) sel.value = keep;
+}
+$('createPayeeBtn').onclick = async () => {
+  $('payeeError').textContent = '';
+  try {
+    await api('POST', { action: 'create_payee', name: $('payeeName').value,
+      accountNumber: $('payeeAccountNumber').value, sortCode: $('payeeSortCode').value });
+    $('payeeName').value = ''; $('payeeAccountNumber').value = ''; $('payeeSortCode').value = '';
+    toast('Payee saved'); load();
+  } catch (e) { $('payeeError').textContent = e.message; }
+};
+$('payPayeeBtn').onclick = async () => {
+  $('payeeError').textContent = '';
+  try {
+    const d = await api('POST', { action: 'pay_payee', payeeId: $('payPayeeSelect').value,
+      fromAccountId: $('payeeFrom').value, amount: $('payPayeeAmount').value,
+      note: $('payPayeeNote').value });
+    $('payPayeeAmount').value = ''; $('payPayeeNote').value = '';
+    toast('Paid' + (d.pointsEarned ? ' · +' + d.pointsEarned + ' points' : '')); load();
+  } catch (e) { $('payeeError').textContent = e.message; }
+};
+function renderDirectDebits() {
+  const box = $('directDebitsList'); box.textContent = '';
+  const list = state.directDebits || [];
+  if (!list.length) box.appendChild(el('p', 'No direct debits.', 'muted'));
+  for (const d of list) {
+    const row = el('div', '', 'tx');
+    row.appendChild(el('span', '↻', 'tx-icon'));
+    const left = el('div', '', 'tx-main');
+    left.appendChild(el('div', d.name + ' · from ' + accountName(d.fromAccountId) +
+      (d.active ? '' : ' · cancelled')));
+    left.appendChild(el('div', 'Day ' + d.dayOfMonth + ' each month' +
+      (d.lastRunMonth ? ' · last ran ' + d.lastRunMonth : ''), 'muted'));
+    row.append(left, el('strong', gbp(d.amount)));
+    if (d.active) {
+      const cancel = el('button', 'Cancel', 'ghost small');
+      cancel.onclick = async () => {
+        await api('POST', { action: 'cancel_direct_debit', id: d.id });
+        toast('Direct debit cancelled'); load();
+      };
+      row.appendChild(cancel);
+    }
+    box.appendChild(row);
+  }
+}
+$('createDdBtn').onclick = async () => {
+  $('ddError').textContent = '';
+  try {
+    await api('POST', { action: 'create_direct_debit', name: $('ddName').value,
+      amount: $('ddAmount').value, fromAccountId: $('ddFrom').value,
+      dayOfMonth: $('ddDay').value });
+    $('ddName').value = ''; $('ddAmount').value = ''; $('ddDay').value = '';
+    toast('Direct debit created'); load();
+  } catch (e) { $('ddError').textContent = e.message; }
+};
+$('runDdBtn').onclick = async () => {
+  try {
+    const d = await api('POST', { action: 'run_direct_debits' });
+    toast(d.ran ? 'Ran ' + d.ran + ' direct debit(s)' : 'No direct debits due'); load();
+  } catch (e) { toast(e.message); }
+};
+function renderCreditScore() {
+  const cs = state.creditScore;
+  if (!cs) return;
+  $('creditScore').textContent = cs.score + ' / 999';
+  $('creditBand').textContent = cs.band;
+  $('creditNote').textContent = cs.note || '';
+  const box = $('creditFactors'); box.textContent = '';
+  for (const f of cs.factors || []) {
+    const row = el('div', '', 'tx');
+    const left = el('div', '', 'tx-main');
+    left.appendChild(el('div', f.label));
+    left.appendChild(el('div', f.detail, 'muted'));
+    row.append(left, el('strong', (f.points >= 0 ? '+' : '') + f.points,
+      f.points >= 0 ? 'green' : 'red'));
+    box.appendChild(row);
+  }
+  chartBars($('creditHistory'), (cs.history || []).map(h =>
+    ({ label: h.date, value: h.score, text: String(h.score) })));
+}
+function renderLoans() {
+  const box = $('loansList'); box.textContent = '';
+  const list = state.loans || [];
+  if (!list.length) box.appendChild(el('p', 'No loans yet.', 'muted'));
+  for (const l of list) {
+    const d = el('div', '', 'account');
+    const top = el('div', '', 'row between');
+    top.appendChild(el('strong', gbp(l.amount) + ' loan · ' + l.status));
+    top.appendChild(el('span', l.status === 'active' ? gbp(l.outstanding) + ' left' : '', 'bal'));
+    d.appendChild(top);
+    d.appendChild(el('div', (l.purpose || 'Personal loan') + ' · ' + l.termMonths +
+      ' months · ' + l.apr + '% APR · ' + gbp(l.monthlyPayment) + '/month' +
+      (l.status === 'active' ? ' · ' + l.paymentsRemaining + ' payment(s) left' : '') +
+      (l.reason ? ' · ' + l.reason : ''), 'muted'));
+    if (l.status === 'active') {
+      const total = l.totalRepayable || 1;
+      const pct = Math.min(100, Math.round((l.repaid || 0) / total * 100));
+      const bar = el('div', '', 'bar'), fill = el('i');
+      fill.style.width = Math.max(2, pct) + '%'; bar.appendChild(fill); d.appendChild(bar);
+      const row = el('div', '', 'row');
+      const amt = document.createElement('input');
+      amt.type = 'number'; amt.min = '0'; amt.step = '0.01';
+      amt.value = Math.min(l.monthlyPayment, l.outstanding); amt.className = 'limit-input';
+      amt.setAttribute('aria-label', 'Repayment amount');
+      const repay = el('button', 'Make repayment', 'ghost small');
+      repay.onclick = async () => {
+        try {
+          const r = await api('POST', { action: 'repay_loan', loanId: l.id, amount: amt.value });
+          toast(r.loan.status === 'repaid' ? 'Loan fully repaid 🎉' : 'Repayment made'); load();
+        } catch (e) { toast(e.message); }
+      };
+      row.append(amt, repay); d.appendChild(row);
+    }
+    box.appendChild(d);
+  }
+}
+$('applyLoanBtn').onclick = async () => {
+  $('loanError').textContent = ''; $('loanApplyResult').textContent = '';
+  try {
+    const d = await api('POST', { action: 'apply_loan', accountId: $('loanAccount').value,
+      amount: $('loanApplyAmount').value, termMonths: $('loanTerm').value,
+      purpose: $('loanPurpose').value });
+    $('loanApplyResult').textContent = d.loan.status === 'active'
+      ? 'Approved ✓ ' + gbp(d.loan.amount) + ' paid into your account · ' +
+        gbp(d.loan.monthlyPayment) + '/month for ' + d.loan.termMonths +
+        ' months at ' + d.loan.apr + '% APR (credit score ' + d.creditScore + ').'
+      : 'Declined — ' + d.loan.reason;
+    load();
+  } catch (e) { $('loanError').textContent = e.message; }
+};
+function renderRewards() {
+  const r = state.rewards;
+  if (!r) return;
+  $('rewardsPoints').textContent = r.points + ' pts';
+  $('rewardsValue').textContent = '= ' + gbp(r.cashbackValue) + ' cashback';
+  $('rewardsRate').textContent = r.rate || '';
+  const box = $('rewardsHistory'); box.textContent = '';
+  if (!r.history.length) box.appendChild(el('p', 'No points yet — spend to earn.', 'muted'));
+  for (const h of r.history.slice(0, 20)) {
+    const row = el('div', '', 'tx');
+    row.appendChild(el('span', '★', 'tx-icon ' + (h.points >= 0 ? 'in' : 'out')));
+    const left = el('div', '', 'tx-main');
+    left.appendChild(el('div', h.description || h.type));
+    left.appendChild(el('div', new Date(h.createdAt).toLocaleString('en-GB'), 'muted'));
+    row.append(left, el('strong', (h.points >= 0 ? '+' : '') + h.points + ' pts',
+      h.points >= 0 ? 'green' : 'red'));
+    box.appendChild(row);
+  }
+}
+$('redeemBtn').onclick = async () => {
+  try {
+    const d = await api('POST', { action: 'redeem_rewards',
+      accountId: $('redeemAccount').value, points: $('redeemPoints').value });
+    $('redeemPoints').value = '';
+    toast('Cashback ' + gbp(d.cashback) + ' credited'); load();
+  } catch (e) { toast(e.message); }
+};
+
+if (pw()) $('loginBtn').click();
