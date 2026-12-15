@@ -104,6 +104,20 @@ async function ensure(db) {
       source_account_id INT, target_account_id INT,
       amount NUMERIC(14,2) NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_alert_rules(
+      id SERIAL PRIMARY KEY,
+      account_id INT REFERENCES bank_accounts(id) ON DELETE CASCADE,
+      threshold NUMERIC(14,2) NOT NULL CHECK (threshold >= 0),
+      enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_disputes(
+      id SERIAL PRIMARY KEY,
+      transaction_id INT NOT NULL REFERENCES bank_transactions(id) ON DELETE CASCADE,
+      reason TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'open',
+      note TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
     await db.query(`CREATE TABLE IF NOT EXISTS bank_payment_requests(
       id SERIAL PRIMARY KEY, title TEXT NOT NULL,
       account_id INT REFERENCES bank_accounts(id) ON DELETE SET NULL,
@@ -1213,6 +1227,194 @@ async function settlePaymentRequest(db, id) {
   });
 }
 
+// ---- Spending insights, search, statement CSV, alert rules, disputes (DEMO) ----
+function spendingInsightsFrom(rows, monthStr) {
+  const month = /^\d{4}-\d{2}$/.test(monthStr || '') ? monthStr : new Date().toISOString().slice(0, 7);
+  const prevDate = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)) - 2, 1));
+  const prevMonth = prevDate.toISOString().slice(0, 7);
+  const norm = (rows || []).map(r => ({ id: r.id, accountId: r.account_id != null ? r.account_id : r.accountId,
+    type: r.type, amount: parseFloat(r.amount) || 0, note: r.note || '', counterparty: r.counterparty || '',
+    category: r.category || 'Other',
+    createdAt: r.created_at || r.createdAt,
+    month: String(r.created_at || r.createdAt || '').slice(0, 7) }));
+  const out = norm.filter(r => OUTFLOW.includes(r.type));
+  const thisOut = out.filter(r => r.month === month), prevOut = out.filter(r => r.month === prevMonth);
+  const catTotals = list => { const o = {}; for (const r of list) o[r.category] = num((o[r.category] || 0) + r.amount); return o; };
+  const cur = catTotals(thisOut), prev = catTotals(prevOut);
+  const categoryChanges = [...new Set([...Object.keys(cur), ...Object.keys(prev)])].map(category => ({
+    category, thisMonth: cur[category] || 0, prevMonth: prev[category] || 0,
+    change: num((cur[category] || 0) - (prev[category] || 0)),
+    changePct: prev[category] ? num(((cur[category] || 0) - prev[category]) / prev[category] * 100) : null,
+    spike: (cur[category] || 0) > 0 && (!prev[category] || (cur[category] - prev[category]) / prev[category] >= 0.5)
+  })).sort((a, b) => b.change - a.change);
+  const largest = [...thisOut].sort((a, b) => b.amount - a.amount).slice(0, 5)
+    .map(r => ({ id: r.id, amount: r.amount, category: r.category, note: r.note, counterparty: r.counterparty, createdAt: r.createdAt }));
+  const dupMap = {};
+  for (const r of out) {
+    const day = String(r.createdAt || '').slice(0, 10);
+    const k = [r.accountId, r.amount.toFixed(2), (r.note || r.counterparty || '').toLowerCase(), day].join('|');
+    (dupMap[k] = dupMap[k] || []).push(r);
+  }
+  const possibleDuplicates = Object.values(dupMap).filter(g => g.length > 1)
+    .map(g => ({ amount: g[0].amount, note: g[0].note, counterparty: g[0].counterparty,
+      date: String(g[0].createdAt || '').slice(0, 10), count: g.length, transactionIds: g.map(r => r.id) }));
+  const weekday = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((day, i) => ({
+    day, total: num(thisOut.filter(r => new Date(r.createdAt).getUTCDay() === i)
+      .reduce((sum, r) => sum + r.amount, 0)) }));
+  const totalOut = num(thisOut.reduce((sum, r) => sum + r.amount, 0));
+  const totalIn = num(norm.filter(r => r.month === month && INFLOW.includes(r.type))
+    .reduce((sum, r) => sum + r.amount, 0));
+  const insights = [];
+  if (categoryChanges[0] && categoryChanges[0].spike && categoryChanges[0].change > 0)
+    insights.push(categoryChanges[0].category + ' spending is up ' + gbpText(categoryChanges[0].change) + ' vs last month (demo).');
+  if (possibleDuplicates.length)
+    insights.push(possibleDuplicates.length + ' possible duplicate charge group(s) found — check before disputing (demo).');
+  if (totalOut > totalIn && totalOut > 0)
+    insights.push('Spending exceeded income this month by ' + gbpText(totalOut - totalIn) + ' (demo).');
+  if (!insights.length) insights.push('No unusual spending patterns detected this month (demo).');
+  return { demo: true, month, prevMonth, totalIn, totalOut, net: num(totalIn - totalOut),
+    transactionCount: thisOut.length, categoryChanges, largest, possibleDuplicates, weekday, insights,
+    note: 'DEMO insights from fictional transactions. Possible duplicates are same account/amount/note/day — verify, not proof of error.' };
+}
+function gbpText(n) { return '£' + num(n).toFixed(2); }
+async function getSpendingInsights(db, month) {
+  const r = await db.query('SELECT * FROM bank_transactions ORDER BY id DESC LIMIT 1000');
+  return spendingInsightsFrom(r.rows, month);
+}
+async function searchTransactions(db, input) {
+  input = input || {};
+  const q = String(input.q || input.query || '').trim().slice(0, 120);
+  const limit = Math.min(200, Math.max(1, parseInt(input.limit, 10) || 50));
+  const clauses = [], params = [];
+  if (q) { params.push('%' + q.replace(/[%_\\]/g, '\\$&') + '%');
+    clauses.push("(note ILIKE $" + params.length + " ESCAPE '\\' OR counterparty ILIKE $" + params.length +
+      " ESCAPE '\\' OR category ILIKE $" + params.length + " ESCAPE '\\' OR type ILIKE $" + params.length + " ESCAPE '\\')"); }
+  if (input.accountId != null && input.accountId !== '') {
+    const aid = validAccountId(input.accountId); if (!aid) throw err('account_id must be a positive number');
+    params.push(aid); clauses.push('account_id=$' + params.length); }
+  if (input.category) { if (!CATEGORIES.includes(input.category)) throw err('Unknown category');
+    params.push(input.category); clauses.push('category=$' + params.length); }
+  if (input.type) { params.push(String(input.type).slice(0, 40)); clauses.push('type=$' + params.length); }
+  if (input.minAmount != null && input.minAmount !== '') { const v = Number(input.minAmount);
+    if (!isFinite(v) || v < 0) throw err('min_amount must be 0 or more');
+    params.push(v); clauses.push('amount>=$' + params.length); }
+  if (input.maxAmount != null && input.maxAmount !== '') { const v = Number(input.maxAmount);
+    if (!isFinite(v) || v < 0) throw err('max_amount must be 0 or more');
+    params.push(v); clauses.push('amount<=$' + params.length); }
+  params.push(limit);
+  const sql = 'SELECT * FROM bank_transactions' + (clauses.length ? ' WHERE ' + clauses.join(' AND ') : '') +
+    ' ORDER BY id DESC LIMIT $' + params.length;
+  const r = await db.query(sql, params);
+  const transactions = r.rows.map(txRow);
+  return { demo: true, query: q, count: transactions.length, transactions,
+    totalIn: num(transactions.filter(t => INFLOW.includes(t.type)).reduce((s, t) => s + t.amount, 0)),
+    totalOut: num(transactions.filter(t => OUTFLOW.includes(t.type)).reduce((s, t) => s + t.amount, 0)) };
+}
+function csvCellBank(v) { const s = v == null ? '' : String(v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }
+async function getStatementCsv(db, input) {
+  input = input || {};
+  const month = /^\d{4}-\d{2}$/.test(input.month || '') ? input.month : new Date().toISOString().slice(0, 7);
+  const params = [month]; let where = "to_char(created_at,'YYYY-MM')=$1";
+  if (input.accountId != null && input.accountId !== '') {
+    const aid = validAccountId(input.accountId); if (!aid) throw err('account_id must be a positive number');
+    params.push(aid); where += ' AND account_id=$2'; }
+  const r = await db.query('SELECT * FROM bank_transactions WHERE ' + where + ' ORDER BY created_at, id LIMIT 1000', params);
+  const rows = r.rows.map(txRow);
+  const header = 'id,date,account_id,type,category,note,counterparty,amount_gbp,balance_after';
+  const csv = [header].concat(rows.map(t => [t.id, t.createdAt, t.accountId, t.type, t.category,
+    t.note, t.counterparty, t.amount, t.balanceAfter == null ? '' : t.balanceAfter].map(csvCellBank).join(','))).join('\n');
+  return { demo: true, month, rows: rows.length, filename: 'linn-bank-statement-' + month + '-demo.csv', csv,
+    totalIn: num(rows.filter(t => INFLOW.includes(t.type)).reduce((s, t) => s + t.amount, 0)),
+    totalOut: num(rows.filter(t => OUTFLOW.includes(t.type)).reduce((s, t) => s + t.amount, 0)),
+    note: 'DEMO statement CSV — fictional transactions, no real money.' };
+}
+function alertRuleRow(r, accounts) {
+  const threshold = parseFloat(r.threshold);
+  const scoped = r.account_id ? (accounts || []).filter(a => a.id === r.account_id) : (accounts || []);
+  const balanceGBP = num(scoped.reduce((s, a) => s + (a.balanceGBP != null ? a.balanceGBP : parseFloat(a.balance) || 0), 0));
+  return { id: r.id, accountId: r.account_id, threshold, enabled: r.enabled !== false,
+    balanceGBP, triggered: r.enabled !== false && balanceGBP < threshold, createdAt: r.created_at };
+}
+async function getAlertRules(db) {
+  const sum = await summary(db);
+  const r = await db.query('SELECT * FROM bank_alert_rules ORDER BY id DESC LIMIT 50');
+  const rules = r.rows.map(x => alertRuleRow(x, sum.accounts));
+  return { demo: true, rules, triggered: rules.filter(x => x.triggered).length,
+    note: 'DEMO low-balance alert rules evaluated against fictional balances (GBP-converted at demo rates). No real alerts are sent.' };
+}
+async function setAlertRule(db, input) {
+  input = input || {};
+  const threshold = num(input.threshold);
+  if (!isFinite(threshold) || threshold < 0 || threshold > 10000000) throw err('Threshold must be 0 or more');
+  let accountId = null;
+  if (input.accountId != null && input.accountId !== '') {
+    accountId = validAccountId(input.accountId);
+    if (!accountId || !await getAccount(db, accountId)) throw err('Account not found');
+  }
+  const enabled = input.enabled === undefined ? true : !!input.enabled;
+  const r = await db.query(
+    'INSERT INTO bank_alert_rules(account_id,threshold,enabled) VALUES($1,$2,$3) RETURNING *',
+    [accountId, threshold, enabled]);
+  await notify(db, 'Low-balance alert rule set: below £' + threshold + (accountId ? ' (one account)' : ' (all accounts)') + ' (demo)');
+  const all = await getAlertRules(db);
+  return { rule: all.rules.find(x => x.id === r.rows[0].id), ...all };
+}
+async function deleteAlertRule(db, id) {
+  const rid = validAccountId(id); if (!rid) throw err('id must be a positive number');
+  const r = await db.query('DELETE FROM bank_alert_rules WHERE id=$1 RETURNING id', [rid]);
+  if (!r.rows[0]) throw err('Alert rule not found');
+  return { deleted: rid, ...(await getAlertRules(db)) };
+}
+function disputeRow(r) {
+  return { id: r.id, transactionId: r.transaction_id, reason: r.reason, status: r.status,
+    note: r.note, createdAt: r.created_at, updatedAt: r.updated_at,
+    transaction: r.tx_amount != null ? { amount: parseFloat(r.tx_amount), type: r.tx_type,
+      note: r.tx_note, category: r.tx_category, accountId: r.tx_account_id, createdAt: r.tx_created_at } : null };
+}
+async function listDisputes(db) {
+  const r = await db.query(
+    `SELECT d.*, t.amount AS tx_amount, t.type AS tx_type, t.note AS tx_note,
+            t.category AS tx_category, t.account_id AS tx_account_id, t.created_at AS tx_created_at
+     FROM bank_disputes d JOIN bank_transactions t ON t.id=d.transaction_id
+     ORDER BY d.id DESC LIMIT 100`);
+  const disputes = r.rows.map(disputeRow);
+  return { demo: true, disputes, open: disputes.filter(d => d.status === 'open' || d.status === 'investigating').length,
+    note: 'DEMO disputes — fictional transactions; raising one moves no real money and contacts no real bank.' };
+}
+async function createDispute(db, input) {
+  input = input || {};
+  const txId = validAccountId(input.transactionId != null ? input.transactionId : input.transaction_id);
+  if (!txId) throw err('transaction_id must be a positive number');
+  const reason = String(input.reason || '').trim().slice(0, 300);
+  if (!reason) throw err('Reason is required');
+  const tx = await db.query('SELECT * FROM bank_transactions WHERE id=$1', [txId]);
+  if (!tx.rows[0]) throw err('Transaction not found');
+  const dup = await db.query(
+    "SELECT id FROM bank_disputes WHERE transaction_id=$1 AND status IN ('open','investigating')", [txId]);
+  if (dup.rows[0]) throw err('An open dispute already exists for this transaction');
+  const r = await db.query(
+    'INSERT INTO bank_disputes(transaction_id,reason) VALUES($1,$2) RETURNING *', [txId, reason]);
+  await notify(db, 'Dispute raised for transaction #' + txId + ' (demo)');
+  const all = await listDisputes(db);
+  return { dispute: all.disputes.find(d => d.id === r.rows[0].id), ...all };
+}
+async function updateDispute(db, input) {
+  input = input || {};
+  const id = validAccountId(input.id); if (!id) throw err('id must be a positive number');
+  const status = String(input.status || '').toLowerCase();
+  if (!['open', 'investigating', 'resolved', 'rejected'].includes(status))
+    throw err('status must be open, investigating, resolved or rejected');
+  const note = String(input.note || '').slice(0, 300);
+  const r = await db.query(
+    'UPDATE bank_disputes SET status=$1, note=$2, updated_at=now() WHERE id=$3 RETURNING *',
+    [status, note, id]);
+  if (!r.rows[0]) throw err('Dispute not found');
+  await notify(db, 'Dispute #' + id + ' marked ' + status + ' (demo)');
+  const all = await listDisputes(db);
+  return { dispute: all.disputes.find(d => d.id === id), ...all };
+}
+
+
 module.exports = { getPool, passwordMatches, ensure, validAmount, num, getAccount,
   withTransaction, withSavepoint, lockAccount, lockAccounts,
   deposit, withdraw, transfer, acctRow, txRow, summary, err, notify, analytics,
@@ -1229,4 +1431,7 @@ module.exports = { getPool, passwordMatches, ensure, validAmount, num, getAccoun
   addDays, nextDirectDebitDate, forecastItems, cashflowForecast,
   roundupFor, getRoundups, setRoundup, applyRoundups,
   detectSubscriptions, getSubscriptions, safeToSpend,
-  paymentRequestRow, listPaymentRequests, createPaymentRequest, settlePaymentRequest };
+  paymentRequestRow, listPaymentRequests, createPaymentRequest, settlePaymentRequest,
+  spendingInsightsFrom, getSpendingInsights, searchTransactions, getStatementCsv,
+  alertRuleRow, getAlertRules, setAlertRule, deleteAlertRule,
+  disputeRow, listDisputes, createDispute, updateDispute };

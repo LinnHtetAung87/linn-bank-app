@@ -1,6 +1,6 @@
 'use strict';
 const B = require('./_bank');
-// 29 MCP tools (added round-ups, subscriptions, safe-to-spend, split-bill requests).
+// 38 MCP tools (added insights, search, statement CSV, alert rules, disputes).
 const TOOLS = [
   { name: 'get_summary', description: 'Total balance, accounts count, this-month in/out (demo bank).', inputSchema: { type: 'object', properties: {} } },
   { name: 'list_accounts', description: 'List demo bank accounts with balances.', inputSchema: { type: 'object', properties: {} } },
@@ -31,6 +31,15 @@ const TOOLS = [
   { name: 'list_payment_requests', description: 'List demo split-bill payment requests with per-person amount, paid count and status.', inputSchema: { type: 'object', properties: {} } },
   { name: 'create_payment_request', description: 'Create a demo split bill: title, account_id, total, people (2-50 including you); per-person share computed.', inputSchema: { type: 'object', properties: { title: { type: 'string' }, account_id: { type: 'number' }, total: { type: 'number' }, people: { type: 'number' } }, required: ['title', 'account_id', 'total', 'people'] } },
   { name: 'settle_payment_request', description: 'Record one demo friend paying their split-bill share into the account; settles when all others have paid.', inputSchema: { type: 'object', properties: { id: { type: 'number' } }, required: ['id'] } },
+  { name: 'get_spending_insights', description: 'Demo spending insights for YYYY-MM (default current): category change vs prev month with spikes, largest spends, possible duplicate charges, weekday totals.', inputSchema: { type: 'object', properties: { month: { type: 'string' } } } },
+  { name: 'search_transactions', description: 'Search demo transactions by text (note/counterparty/category/type), account_id, category, type and amount range; returns matches with in/out totals.', inputSchema: { type: 'object', properties: { q: { type: 'string' }, account_id: { type: 'number' }, category: { type: 'string' }, type: { type: 'string' }, min_amount: { type: 'number' }, max_amount: { type: 'number' }, limit: { type: 'number' } } } },
+  { name: 'get_statement_csv', description: 'Demo monthly statement as CSV text for YYYY-MM (default current), optional account_id, with in/out totals.', inputSchema: { type: 'object', properties: { month: { type: 'string' }, account_id: { type: 'number' } } } },
+  { name: 'get_alert_rules', description: 'List demo low-balance alert rules (threshold, scope, current GBP balance, triggered state). No real alerts sent.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'set_alert_rule', description: 'Create a demo low-balance alert rule: threshold GBP, optional account_id (omit = all accounts), enabled default true.', inputSchema: { type: 'object', properties: { threshold: { type: 'number' }, account_id: { type: 'number' }, enabled: { type: 'boolean' } }, required: ['threshold'] } },
+  { name: 'delete_alert_rule', description: 'Delete a demo low-balance alert rule by id.', inputSchema: { type: 'object', properties: { id: { type: 'number' } }, required: ['id'] } },
+  { name: 'list_disputes', description: 'List demo transaction disputes with status and the disputed transaction details.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'create_dispute', description: 'Raise a demo dispute on a transaction (transaction_id, reason); one open dispute per transaction, moves no money.', inputSchema: { type: 'object', properties: { transaction_id: { type: 'number' }, reason: { type: 'string' } }, required: ['transaction_id', 'reason'] } },
+  { name: 'update_dispute', description: 'Update a demo dispute status (open/investigating/resolved/rejected) with optional note.', inputSchema: { type: 'object', properties: { id: { type: 'number' }, status: { type: 'string' }, note: { type: 'string' } }, required: ['id', 'status'] } },
 ];
 function validId(v) { const n = Math.floor(parseFloat(v)); return Number.isFinite(n) && n > 0 ? n : null; }
 function send(res, status, body) {
@@ -166,6 +175,29 @@ module.exports = async (req, res) => {
       const rid = validId(args.id);
       if (!rid) return rpcErr(-32602, 'id must be a positive number');
       data = await B.settlePaymentRequest(db, rid);
+    } else if (name === 'get_spending_insights') {
+      data = await B.getSpendingInsights(db, args.month);
+    } else if (name === 'search_transactions') {
+      data = await B.searchTransactions(db, { q: args.q, accountId: args.account_id,
+        category: args.category, type: args.type, minAmount: args.min_amount,
+        maxAmount: args.max_amount, limit: args.limit });
+    } else if (name === 'get_statement_csv') {
+      data = await B.getStatementCsv(db, { month: args.month, accountId: args.account_id });
+    } else if (name === 'get_alert_rules') {
+      data = await B.getAlertRules(db);
+    } else if (name === 'set_alert_rule') {
+      data = await B.setAlertRule(db, { threshold: args.threshold,
+        accountId: args.account_id, enabled: args.enabled });
+    } else if (name === 'delete_alert_rule') {
+      const rid = validId(args.id);
+      if (!rid) return rpcErr(-32602, 'id must be a positive number');
+      data = await B.deleteAlertRule(db, rid);
+    } else if (name === 'list_disputes') {
+      data = await B.listDisputes(db);
+    } else if (name === 'create_dispute') {
+      data = await B.createDispute(db, { transactionId: args.transaction_id, reason: args.reason });
+    } else if (name === 'update_dispute') {
+      data = await B.updateDispute(db, args);
     } else return rpcErr(-32601, 'Unknown tool: ' + name);
     return send(res, 200, { jsonrpc: '2.0', id,
       result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] } });

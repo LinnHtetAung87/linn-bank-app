@@ -29,6 +29,7 @@ async function load() {
   renderGoals(); renderScheduled(); renderNotifications(); renderAnalytics();
   renderPayees(); renderDirectDebits(); renderLoans(); renderCreditScore(); renderRewards();
   renderBudgets(); renderCashflow(); renderSafeAndSubs(); renderRoundups(); renderPaymentRequests();
+  renderInsights(); renderAlertRules(); renderDisputes();
   renderIntegrations();
 }
 function renderIntegrations() {
@@ -54,6 +55,16 @@ function fillSelects() {
   const ext = el('option', 'External payee…'); ext.value = ''; st.appendChild(ext);
   for (const a of state.accounts) { const o = el('option', a.name); o.value = a.id; st.appendChild(o); }
   st.value = keepSt;
+  const ar = $('alertRuleAccount'), keepAr = ar.value; ar.textContent = '';
+  const allAr = el('option', 'All accounts · အားလုံး'); allAr.value = ''; ar.appendChild(allAr);
+  for (const a of state.accounts) { const o = el('option', a.name); o.value = a.id; ar.appendChild(o); }
+  ar.value = keepAr;
+  const dt = $('disputeTx'), keepDt = dt.value; dt.textContent = '';
+  for (const tx of (state.transactions || []).slice(0, 50)) {
+    const o = el('option', '#' + tx.id + ' · ' + tx.type + ' ' + gbp(tx.amount) +
+      (tx.note ? ' · ' + tx.note : '')); o.value = tx.id; dt.appendChild(o);
+  }
+  if (keepDt) dt.value = keepDt;
   const t = $('txAccount'), keep = t.value; t.textContent = '';
   const all = el('option', 'All accounts'); all.value = ''; t.appendChild(all);
   for (const a of state.accounts) { const o = el('option', a.name); o.value = a.id; t.appendChild(o); }
@@ -790,6 +801,91 @@ $('createSplitBtn').onclick = async () => {
     $('splitTitle').value = ''; $('splitTotal').value = '';
     toast('Split bill created · ဖန်တီးပြီး'); load();
   } catch (e) { $('splitError').textContent = e.message; }
+};
+
+function renderInsights() {
+  const box = $('insightsList'); if (!box) return; box.textContent = '';
+  const x = state.insights;
+  if (!x) { box.appendChild(el('p', 'No insights yet. · မရှိသေးပါ။', 'muted')); return; }
+  box.appendChild(el('p', x.month + ' · in ' + gbp(x.totalIn) + ' · out ' + gbp(x.totalOut) +
+    ' · net ' + gbp(x.net) + ' (DEMO)', 'muted'));
+  for (const line of x.insights || []) box.appendChild(el('p', '💡 ' + line));
+  for (const c of (x.categoryChanges || []).slice(0, 5)) {
+    if (!c.thisMonth && !c.prevMonth) continue;
+    box.appendChild(el('div', c.category + ': ' + gbp(c.thisMonth) + ' vs ' + gbp(c.prevMonth) +
+      ' last month' + (c.spike ? ' ⚠️ spike · တက်နေသည်' : ''), 'muted'));
+  }
+  for (const d of x.possibleDuplicates || [])
+    box.appendChild(el('p', '⚠️ Possible duplicate · ထပ်နေနိုင်သည်: ' + gbp(d.amount) +
+      (d.note ? ' · ' + d.note : '') + ' ×' + d.count + ' on ' + d.date));
+}
+function renderAlertRules() {
+  const box = $('alertRulesList'); if (!box) return; box.textContent = '';
+  const rules = (state.alertRules && state.alertRules.rules) || [];
+  if (!rules.length) {
+    box.appendChild(el('p', 'No alert rules yet. · မရှိသေးပါ။', 'muted')); return;
+  }
+  for (const r of rules) {
+    const d = el('div', '', 'account');
+    const top = el('div', '', 'row between');
+    top.appendChild(el('strong', (r.accountId ? accountName(r.accountId) : 'All accounts · အားလုံး') +
+      ' below ' + gbp(r.threshold) + (r.triggered ? ' ⚠️ triggered · သတိပေးချက်' : '')));
+    top.appendChild(el('span', gbp(r.balanceGBP), 'bal'));
+    d.appendChild(top);
+    const del = el('button', 'Remove · ဖယ်ရှားရန်', 'ghost small');
+    del.onclick = async () => {
+      try { await api('POST', { action: 'delete_alert_rule', id: r.id }); toast('Alert removed'); load(); }
+      catch (e) { toast(e.message); }
+    };
+    d.appendChild(del); box.appendChild(d);
+  }
+}
+function renderDisputes() {
+  const box = $('disputesList'); if (!box) return; box.textContent = '';
+  const list = (state.disputes && state.disputes.disputes) || [];
+  if (!list.length) {
+    box.appendChild(el('p', 'No disputes. · မရှိပါ။', 'muted')); return;
+  }
+  for (const d0 of list) {
+    const d = el('div', '', 'account');
+    const top = el('div', '', 'row between');
+    top.appendChild(el('strong', 'Dispute #' + d0.id + ' · tx #' + d0.transactionId + ' · ' + d0.status));
+    if (d0.transaction) top.appendChild(el('span', gbp(d0.transaction.amount), 'bal'));
+    d.appendChild(top);
+    d.appendChild(el('div', d0.reason + (d0.note ? ' — ' + d0.note : ''), 'muted'));
+    if (d0.status === 'open' || d0.status === 'investigating') {
+      const row = el('div', '', 'row');
+      for (const [label, status] of [['Investigate · စစ်ဆေးရန်', 'investigating'],
+                                     ['Resolve · ဖြေရှင်းပြီး', 'resolved'],
+                                     ['Reject · ပယ်ချရန်', 'rejected']]) {
+        if (status === d0.status) continue;
+        const b = el('button', label, 'ghost small');
+        b.onclick = async () => {
+          try { await api('POST', { action: 'update_dispute', id: d0.id, status }); toast('Dispute ' + status); load(); }
+          catch (e) { toast(e.message); }
+        };
+        row.appendChild(b);
+      }
+      d.appendChild(row);
+    }
+    box.appendChild(d);
+  }
+}
+$('createAlertRuleBtn').onclick = async () => {
+  $('alertRuleError').textContent = '';
+  try {
+    await api('POST', { action: 'set_alert_rule', threshold: $('alertThreshold').value,
+      accountId: $('alertRuleAccount').value || null });
+    $('alertThreshold').value = ''; toast('Alert set · သတ်မှတ်ပြီး'); load();
+  } catch (e) { $('alertRuleError').textContent = e.message; }
+};
+$('createDisputeBtn').onclick = async () => {
+  $('disputeError').textContent = '';
+  try {
+    await api('POST', { action: 'create_dispute', transactionId: $('disputeTx').value,
+      reason: $('disputeReason').value });
+    $('disputeReason').value = ''; toast('Dispute raised · တင်ပြပြီး'); load();
+  } catch (e) { $('disputeError').textContent = e.message; }
 };
 
 if (pw()) $('loginBtn').click();

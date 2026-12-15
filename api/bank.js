@@ -51,6 +51,9 @@ module.exports = async (req, res) => {
         subscriptions: await B.getSubscriptions(db),
         safeToSpend: await B.safeToSpend(db),
         paymentRequests: (await B.listPaymentRequests(db)).requests,
+        insights: await B.getSpendingInsights(db),
+        alertRules: await B.getAlertRules(db),
+        disputes: await B.listDisputes(db),
         analytics: await B.analytics(db) });
     }
     if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
@@ -294,6 +297,27 @@ module.exports = async (req, res) => {
         'UPDATE bank_direct_debits SET active=NOT active WHERE id=$1 RETURNING *', [b.id]);
       if (!r.rows[0]) return send(res, 404, { error: 'Direct debit not found' });
       return send(res, 200, { ok: true, directDebit: B.directDebitRow(r.rows[0]) });
+    }
+    if (action === 'get_insights') {
+      return send(res, 200, { ok: true, insights: await B.getSpendingInsights(db, b.month) });
+    }
+    if (action === 'search_transactions') {
+      return send(res, 200, { ok: true, ...(await B.searchTransactions(db, b)) });
+    }
+    if (action === 'statement_csv') {
+      return send(res, 200, { ok: true, ...(await B.getStatementCsv(db, b)) });
+    }
+    if (action === 'set_alert_rule') {
+      return send(res, 200, { ok: true, ...(await B.setAlertRule(db, b)) });
+    }
+    if (action === 'delete_alert_rule') {
+      return send(res, 200, { ok: true, ...(await B.deleteAlertRule(db, b.id)) });
+    }
+    if (action === 'create_dispute') {
+      return send(res, 200, { ok: true, ...(await B.createDispute(db, b)) });
+    }
+    if (action === 'update_dispute') {
+      return send(res, 200, { ok: true, ...(await B.updateDispute(db, b)) });
     }
     if (action === 'seed') {
       const c = await db.query('SELECT COUNT(*)::int AS n FROM bank_accounts');

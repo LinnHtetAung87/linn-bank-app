@@ -130,6 +130,35 @@
     </section>
 
     <section class="card">
+      <h2>Spending insights · သုံးစွဲမှု အမြင်များ <span class="badge">DEMO</span></h2>
+      <div id="insightsList"></div>
+    </section>
+
+    <section class="card">
+      <h2>Low-balance alerts · လက်ကျန်နည်း သတိပေးချက် <span class="badge">DEMO</span></h2>
+      <p class="muted">Warn me when a balance falls below a threshold (demo check only, no real alerts sent).</p>
+      <div id="alertRulesList"></div>
+      <div class="grid">
+        <select id="alertRuleAccount"><option value="">All accounts · အားလုံး</option></select>
+        <input id="alertThreshold" type="number" min="0" step="0.01" placeholder="Threshold £ (e.g. 200)">
+        <button id="createAlertRuleBtn" class="primary pill">Set alert · သတ်မှတ်ရန်</button>
+      </div>
+      <p id="alertRuleError" class="error"></p>
+    </section>
+
+    <section class="card">
+      <h2>Disputes · အငြင်းပွားမှုများ <span class="badge">DEMO</span></h2>
+      <p class="muted">Flag a transaction you do not recognise (demo — no real money moves).</p>
+      <div id="disputesList"></div>
+      <div class="grid">
+        <select id="disputeTx"></select>
+        <input id="disputeReason" placeholder="Reason (e.g. I do not recognise this)">
+        <button id="createDisputeBtn" class="primary pill">Raise dispute · တင်ပြရန်</button>
+      </div>
+      <p id="disputeError" class="error"></p>
+    </section>
+
+    <section class="card">
       <h2>Credit score <span class="badge">DEMO</span></h2>
       <div class="row between"><strong id="creditScore" class="score-big">—</strong>
         <span id="creditBand" class="badge"></span></div>
