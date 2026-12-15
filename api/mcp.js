@@ -1,6 +1,6 @@
 'use strict';
 const B = require('./_bank');
-// 18 MCP tools (v1.1.0: added get_integrations).
+// 21 MCP tools (added get_budgets, set_budget, get_cashflow_forecast).
 const TOOLS = [
   { name: 'get_summary', description: 'Total balance, accounts count, this-month in/out (demo bank).', inputSchema: { type: 'object', properties: {} } },
   { name: 'list_accounts', description: 'List demo bank accounts with balances.', inputSchema: { type: 'object', properties: {} } },
@@ -20,6 +20,9 @@ const TOOLS = [
   { name: 'apply_loan', description: 'Apply for a demo loan; auto decision from credit score and balance.', inputSchema: { type: 'object', properties: { account_id: { type: 'number' }, amount: { type: 'number' }, term_months: { type: 'number' }, purpose: { type: 'string' } }, required: ['account_id', 'amount', 'term_months'] } },
   { name: 'redeem_rewards', description: 'Redeem rewards points for cashback into an account (100 points = £1).', inputSchema: { type: 'object', properties: { account_id: { type: 'number' }, points: { type: 'number' } }, required: ['account_id', 'points'] } },
   { name: 'get_integrations', description: 'Integration status booleans (no keys): Resend email configured or queued; Stripe not applicable (demo bank, no real money). Includes email queue counts.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'get_budgets', description: 'Category monthly budgets with this-month spend, remaining and over-budget flags (demo).', inputSchema: { type: 'object', properties: {} } },
+  { name: 'set_budget', description: 'Set a category monthly budget limit (demo); monthly_limit 0 removes it.', inputSchema: { type: 'object', properties: { category: { type: 'string' }, monthly_limit: { type: 'number' } }, required: ['category', 'monthly_limit'] } },
+  { name: 'get_cashflow_forecast', description: 'Forecast known outflows (scheduled payments, direct debits, loan repayments) over the next days (default 30) vs current balance (demo, no real money).', inputSchema: { type: 'object', properties: { days: { type: 'number' } } } },
 ];
 function validId(v) { const n = Math.floor(parseFloat(v)); return Number.isFinite(n) && n > 0 ? n : null; }
 function send(res, status, body) {
@@ -122,6 +125,18 @@ module.exports = async (req, res) => {
       if (!Number.isFinite(points) || points <= 0)
         return rpcErr(-32602, 'points must be more than 0');
       data = await B.redeemRewards(db, accountId, points);
+    } else if (name === 'get_budgets') {
+      data = await B.getBudgets(db);
+    } else if (name === 'set_budget') {
+      const category = typeof args.category === 'string' ? args.category : '';
+      if (!B.CATEGORIES.includes(category))
+        return rpcErr(-32602, 'category must be one of ' + B.CATEGORIES.join(', '));
+      const limit = B.num(args.monthly_limit);
+      if (!Number.isFinite(limit) || limit < 0)
+        return rpcErr(-32602, 'monthly_limit must be 0 or more');
+      data = await B.setBudget(db, category, limit);
+    } else if (name === 'get_cashflow_forecast') {
+      data = await B.cashflowForecast(db, args.days);
     } else return rpcErr(-32601, 'Unknown tool: ' + name);
     return send(res, 200, { jsonrpc: '2.0', id,
       result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] } });

@@ -73,6 +73,24 @@
     </section>
 
     <section class="card">
+      <h2>Budgets · ဘတ်ဂျက်များ <span class="badge">DEMO</span></h2>
+      <p class="muted">Monthly limit per category vs this month's spending · အမျိုးအစားအလိုက် လစဉ် ကန့်သတ်ချက်နှင့် ဒီလ သုံးစွဲမှု</p>
+      <div id="budgetsList"></div>
+      <div class="grid">
+        <select id="budgetCategory"></select>
+        <input id="budgetLimit" type="number" min="0" step="0.01" placeholder="Monthly limit £ (0 removes)">
+        <button id="setBudgetBtn" class="primary pill">Set budget · ဘတ်ဂျက် သတ်မှတ်ရန်</button>
+      </div>
+      <p id="budgetError" class="error"></p>
+    </section>
+
+    <section class="card">
+      <h2>Cashflow forecast · ငွေစီးဆင်းမှု ခန့်မှန်းချက် <span class="badge">DEMO</span></h2>
+      <p class="muted" id="cashflowSummary">Next 30 days: scheduled payments, direct debits and loan repayments.</p>
+      <div id="cashflowList"></div>
+    </section>
+
+    <section class="card">
       <h2>Credit score <span class="badge">DEMO</span></h2>
       <div class="row between"><strong id="creditScore" class="score-big">—</strong>
         <span id="creditBand" class="badge"></span></div>
@@ -101,6 +119,7 @@
       <div class="grid">
         <input id="goalName" placeholder="Goal name (e.g. Holiday)">
         <input id="goalTarget" type="number" min="0" step="0.01" placeholder="Target amount">
+        <label class="muted">Deadline · နောက်ဆုံးရက် <input id="goalDeadline" type="date"></label>
         <select id="goalAccount"></select>
         <button id="createGoalBtn" class="primary pill">Create goal</button>
       </div>

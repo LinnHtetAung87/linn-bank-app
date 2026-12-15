@@ -45,6 +45,8 @@ module.exports = async (req, res) => {
         loans: loans.rows.map(B.loanRow),
         creditScore: await B.creditScore(db),
         rewards: await B.getRewards(db),
+        budgets: await B.getBudgets(db),
+        cashflow: await B.cashflowForecast(db, 30),
         analytics: await B.analytics(db) });
     }
     if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
@@ -126,8 +128,9 @@ module.exports = async (req, res) => {
       if (!target) return send(res, 400, { error: 'Target must be more than 0' });
       const a = await B.getAccount(db, b.accountId);
       if (!a) return send(res, 404, { error: 'Account not found' });
-      const r = await db.query('INSERT INTO bank_goals(name,account_id,target) VALUES($1,$2,$3) RETURNING *',
-        [name, b.accountId, target]);
+      const deadline = /^\d{4}-\d{2}-\d{2}$/.test(b.deadline || '') ? b.deadline : null;
+      const r = await db.query('INSERT INTO bank_goals(name,account_id,target,deadline) VALUES($1,$2,$3,$4) RETURNING *',
+        [name, b.accountId, target, deadline]);
       return send(res, 200, { ok: true, goal: B.goalRow(r.rows[0]) });
     }
     if (action === 'add_to_goal') {
@@ -246,6 +249,35 @@ module.exports = async (req, res) => {
     if (action === 'redeem_rewards') {
       return send(res, 200, { ok: true,
         ...(await B.redeemRewards(db, b.accountId, b.points)) });
+    }
+    if (action === 'set_budget') {
+      return send(res, 200, { ok: true,
+        ...(await B.setBudget(db, String(b.category || ''), b.monthlyLimit)) });
+    }
+    if (action === 'delete_budget') {
+      return send(res, 200, { ok: true, ...(await B.deleteBudget(db, b.id)) });
+    }
+    if (action === 'get_cashflow') {
+      return send(res, 200, { ok: true, cashflow: await B.cashflowForecast(db, b.days) });
+    }
+    if (action === 'toggle_scheduled') {
+      // Pause/resume. Resuming a payment whose date passed while paused
+      // makes it due today (not backdated), so it runs once on next run-due.
+      const r = await db.query(
+        `UPDATE bank_scheduled SET active=NOT active,
+           next_date=CASE WHEN NOT active AND next_date < CURRENT_DATE
+                          THEN CURRENT_DATE ELSE next_date END
+         WHERE id=$1 RETURNING *`, [b.id]);
+      if (!r.rows[0]) return send(res, 404, { error: 'Scheduled payment not found' });
+      return send(res, 200, { ok: true, scheduled: B.scheduledRow(r.rows[0]) });
+    }
+    if (action === 'toggle_direct_debit') {
+      // Pause/resume. last_run_month is kept, so resuming in a month it
+      // already collected cannot collect twice.
+      const r = await db.query(
+        'UPDATE bank_direct_debits SET active=NOT active WHERE id=$1 RETURNING *', [b.id]);
+      if (!r.rows[0]) return send(res, 404, { error: 'Direct debit not found' });
+      return send(res, 200, { ok: true, directDebit: B.directDebitRow(r.rows[0]) });
     }
     if (action === 'seed') {
       const c = await db.query('SELECT COUNT(*)::int AS n FROM bank_accounts');

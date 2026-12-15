@@ -28,6 +28,7 @@ async function load() {
   renderAccounts(); renderCards(); renderTx(); fillSelects();
   renderGoals(); renderScheduled(); renderNotifications(); renderAnalytics();
   renderPayees(); renderDirectDebits(); renderLoans(); renderCreditScore(); renderRewards();
+  renderBudgets(); renderCashflow();
   renderIntegrations();
 }
 function renderIntegrations() {
@@ -232,7 +233,10 @@ function renderGoals() {
     top.appendChild(el('strong', g.name + (g.reached ? ' 🎉 reached' : '')));
     top.appendChild(el('span', gbp(g.saved) + ' / ' + gbp(g.target), 'bal'));
     d.appendChild(top);
-    d.appendChild(el('div', g.percent + '% · from ' + accountName(g.accountId), 'muted'));
+    d.appendChild(el('div', g.percent + '% · from ' + accountName(g.accountId) +
+      (g.deadline ? ' · deadline ' + g.deadline +
+        (g.daysLeft < 0 ? ' (overdue)' : ' (' + g.daysLeft + ' days left)') +
+        (g.monthlyNeeded ? ' · save ' + gbp(g.monthlyNeeded) + '/month · လစဉ် စုရန်' : '') : ''), 'muted'));
     const bar = el('div', '', 'bar'), fill = el('i'); fill.style.width = Math.max(2, g.percent) + '%';
     bar.appendChild(fill); d.appendChild(bar);
     const row = el('div', '', 'row');
@@ -262,17 +266,15 @@ function renderScheduled() {
     const left = el('div', '', 'tx-main');
     left.appendChild(el('div', accountName(s.fromAccountId) + ' → ' +
       (s.toAccountId ? accountName(s.toAccountId) : s.externalName) +
-      ' · ' + s.frequency + (s.active ? '' : ' · cancelled')));
+      ' · ' + s.frequency + (s.active ? '' : ' · paused · ရပ်ထားသည်')));
     left.appendChild(el('div', 'Next: ' + s.nextDate, 'muted'));
     d.append(left, el('strong', gbp(s.amount)));
-    if (s.active) {
-      const cancel = el('button', 'Cancel', 'ghost small');
-      cancel.onclick = async () => {
-        await api('POST', { action: 'cancel_scheduled', id: s.id });
-        toast('Scheduled payment cancelled'); load();
-      };
-      d.appendChild(cancel);
-    }
+    const toggle = el('button', s.active ? 'Pause · ရပ်ရန်' : 'Resume · ပြန်စရန်', 'ghost small');
+    toggle.onclick = async () => {
+      await api('POST', { action: 'toggle_scheduled', id: s.id });
+      toast(s.active ? 'Scheduled payment paused' : 'Scheduled payment resumed'); load();
+    };
+    d.appendChild(toggle);
     box.appendChild(d);
   }
 }
@@ -328,8 +330,10 @@ $('markReadBtn').onclick = async () => {
 $('createGoalBtn').onclick = async () => {
   try {
     await api('POST', { action: 'create_goal', name: $('goalName').value,
-      target: $('goalTarget').value, accountId: $('goalAccount').value });
-    $('goalName').value = ''; $('goalTarget').value = ''; toast('Goal created'); load();
+      target: $('goalTarget').value, accountId: $('goalAccount').value,
+      deadline: $('goalDeadline').value || null });
+    $('goalName').value = ''; $('goalTarget').value = ''; $('goalDeadline').value = '';
+    toast('Goal created'); load();
   } catch (e) { toast(e.message); }
 };
 $('createScheduledBtn').onclick = async () => {
@@ -486,18 +490,16 @@ function renderDirectDebits() {
     row.appendChild(el('span', '↻', 'tx-icon'));
     const left = el('div', '', 'tx-main');
     left.appendChild(el('div', d.name + ' · from ' + accountName(d.fromAccountId) +
-      (d.active ? '' : ' · cancelled')));
+      (d.active ? '' : ' · paused · ရပ်ထားသည်')));
     left.appendChild(el('div', 'Day ' + d.dayOfMonth + ' each month' +
       (d.lastRunMonth ? ' · last ran ' + d.lastRunMonth : ''), 'muted'));
     row.append(left, el('strong', gbp(d.amount)));
-    if (d.active) {
-      const cancel = el('button', 'Cancel', 'ghost small');
-      cancel.onclick = async () => {
-        await api('POST', { action: 'cancel_direct_debit', id: d.id });
-        toast('Direct debit cancelled'); load();
-      };
-      row.appendChild(cancel);
-    }
+    const toggle = el('button', d.active ? 'Pause · ရပ်ရန်' : 'Resume · ပြန်စရန်', 'ghost small');
+    toggle.onclick = async () => {
+      await api('POST', { action: 'toggle_direct_debit', id: d.id });
+      toast(d.active ? 'Direct debit paused' : 'Direct debit resumed'); load();
+    };
+    row.appendChild(toggle);
     box.appendChild(row);
   }
 }
@@ -613,5 +615,69 @@ $('redeemBtn').onclick = async () => {
     toast('Cashback ' + gbp(d.cashback) + ' credited'); load();
   } catch (e) { toast(e.message); }
 };
+
+/* --- Budgets + cashflow forecast (EN / မြန်မာ) --- */
+function renderBudgets() {
+  const data = state.budgets || { budgets: [], categories: [] };
+  const sel = $('budgetCategory'), keep = sel.value; sel.textContent = '';
+  for (const c of data.categories || []) { const o = el('option', c); o.value = c; sel.appendChild(o); }
+  if (keep) sel.value = keep;
+  const box = $('budgetsList'); box.textContent = '';
+  if (!data.budgets.length) {
+    box.appendChild(el('p', 'No budgets yet — set a monthly limit below. · ဘတ်ဂျက် မရှိသေးပါ။', 'muted'));
+    return;
+  }
+  for (const b of data.budgets) {
+    const d = el('div', '', 'account');
+    const top = el('div', '', 'row between');
+    top.appendChild(el('strong', b.category +
+      (b.overBudget ? ' ⚠️ over budget · ကျော်နေသည်' : b.nearLimit ? ' ⚠️ near limit · နီးနေသည်' : '')));
+    top.appendChild(el('span', gbp(b.spent) + ' / ' + gbp(b.monthlyLimit), 'bal'));
+    d.appendChild(top);
+    d.appendChild(el('div', b.percent + '% used · ' + gbp(Math.abs(b.remaining)) +
+      (b.remaining >= 0 ? ' left · ကျန်သည်' : ' over · ကျော်သည်'), 'muted'));
+    const bar = el('div', '', 'bar'), fill = el('i');
+    fill.style.width = Math.max(2, Math.min(100, b.percent)) + '%';
+    if (b.overBudget) fill.style.background = '#dc2626';
+    bar.appendChild(fill); d.appendChild(bar);
+    const del = el('button', 'Remove · ဖယ်ရှားရန်', 'ghost small');
+    del.onclick = async () => {
+      await api('POST', { action: 'delete_budget', id: b.id });
+      toast('Budget removed'); load();
+    };
+    d.appendChild(del); box.appendChild(d);
+  }
+}
+$('setBudgetBtn').onclick = async () => {
+  $('budgetError').textContent = '';
+  try {
+    await api('POST', { action: 'set_budget', category: $('budgetCategory').value,
+      monthlyLimit: $('budgetLimit').value });
+    $('budgetLimit').value = ''; toast('Budget set · ဘတ်ဂျက် သတ်မှတ်ပြီး'); load();
+  } catch (e) { $('budgetError').textContent = e.message; }
+};
+function renderCashflow() {
+  const c = state.cashflow;
+  const box = $('cashflowList'); box.textContent = '';
+  if (!c) return;
+  $('cashflowSummary').textContent =
+    'Next ' + c.days + ' days (' + c.from + ' → ' + c.to + '): out ' + gbp(c.forecastOut) +
+    ' · balance ' + gbp(c.currentBalanceGBP) + ' → projected ' + gbp(c.projectedBalanceGBP) +
+    (c.shortfall ? ' ⚠️ shortfall · ငွေ မလောက်နိုင်ပါ' : '') +
+    ' · နောက် ' + c.days + ' ရက် ခန့်မှန်းချက် (DEMO, no real money)';
+  if (!c.items.length) {
+    box.appendChild(el('p', 'No scheduled payments, direct debits or loan repayments due. · ပေးရန်ရှိတာ မရှိပါ။', 'muted'));
+    return;
+  }
+  for (const i of c.items) {
+    const row = el('div', '', 'tx');
+    row.appendChild(el('span', '◷', 'tx-icon'));
+    const left = el('div', '', 'tx-main');
+    left.appendChild(el('div', i.label));
+    left.appendChild(el('div', i.date + ' · from ' + accountName(i.accountId), 'muted'));
+    row.append(left, el('strong', '−' + gbp(i.amount)));
+    box.appendChild(row);
+  }
+}
 
 if (pw()) $('loginBtn').click();

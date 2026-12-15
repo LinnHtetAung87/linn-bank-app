@@ -86,6 +86,12 @@ async function ensure(db) {
       id SERIAL PRIMARY KEY, kind TEXT, to_email TEXT, subject TEXT,
       status TEXT, detail TEXT, provider_id TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now(), sent_at TIMESTAMPTZ)`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_budgets(
+      id SERIAL PRIMARY KEY, category TEXT NOT NULL UNIQUE,
+      monthly_limit NUMERIC(14,2) NOT NULL CHECK (monthly_limit >= 0),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`ALTER TABLE bank_goals ADD COLUMN IF NOT EXISTS deadline DATE`);
   })();
   return ready;
 }
@@ -392,11 +398,25 @@ function acctRow(a) {
     projectedYearlyInterest: a.type === 'savings' ? num(balance * 0.04) : 0,
     frozen: a.frozen, createdAt: a.created_at };
 }
-function goalRow(g) {
+function goalRow(g, todayStr) {
   const target = parseFloat(g.target), saved = parseFloat(g.saved);
+  const deadline = g.deadline
+    ? (g.deadline instanceof Date ? g.deadline.toISOString().slice(0, 10)
+      : String(g.deadline).slice(0, 10)) : null;
+  let daysLeft = null, monthlyNeeded = null;
+  if (deadline) {
+    const today = todayStr || new Date().toISOString().slice(0, 10);
+    daysLeft = Math.round((Date.parse(deadline + 'T00:00:00Z')
+      - Date.parse(today + 'T00:00:00Z')) / 86400000);
+    const remaining = Math.max(0, target - saved);
+    // Months left (min 1) so an overdue goal shows the full amount needed now.
+    monthlyNeeded = remaining > 0
+      ? num(remaining / Math.max(1, Math.ceil(daysLeft / 30))) : 0;
+  }
   return { id: g.id, name: g.name, accountId: g.account_id, target, saved,
     percent: target > 0 ? Math.min(100, Math.round(saved / target * 100)) : 0,
-    reached: saved >= target, createdAt: g.created_at };
+    reached: saved >= target, deadline, daysLeft, monthlyNeeded,
+    createdAt: g.created_at };
 }
 function scheduledRow(s) {
   return { id: s.id, fromAccountId: s.from_account_id, toAccountId: s.to_account_id,
@@ -848,6 +868,125 @@ async function repayLoan(db, loanId, amount) {
   });
 }
 
+/* --- Category budgets (monthly limit vs this month's outflows) --- */
+function budgetRow(b, spent) {
+  const limit = parseFloat(b.monthly_limit);
+  const used = num(spent || 0);
+  return { id: b.id, category: b.category, monthlyLimit: limit, spent: used,
+    remaining: num(limit - used),
+    percent: limit > 0 ? Math.min(999, Math.round(used / limit * 100)) : 0,
+    overBudget: limit > 0 && used > limit,
+    nearLimit: limit > 0 && used <= limit && used >= limit * 0.8,
+    createdAt: b.created_at, updatedAt: b.updated_at };
+}
+async function getBudgets(db) {
+  const r = await db.query('SELECT * FROM bank_budgets ORDER BY category');
+  const month = new Date().toISOString().slice(0, 7);
+  const spent = await db.query(
+    `SELECT COALESCE(category,'Other') AS category, SUM(amount) AS total
+     FROM bank_transactions
+     WHERE type IN ('withdraw','transfer_out','goal','payee','direct_debit','loan_repayment')
+       AND to_char(created_at,'YYYY-MM')=$1 GROUP BY category`, [month]);
+  const byCat = Object.fromEntries(spent.rows.map(x => [x.category, parseFloat(x.total)]));
+  return { month, categories: CATEGORIES,
+    budgets: r.rows.map(b => budgetRow(b, byCat[b.category] || 0)) };
+}
+async function setBudget(db, category, limit) {
+  if (!CATEGORIES.includes(category)) throw err('Unknown category');
+  const n = num(limit);
+  if (!Number.isFinite(n) || n < 0 || n > 10000000)
+    throw err('Monthly limit must be 0 or more');
+  if (n === 0) { // 0 clears the budget
+    await db.query('DELETE FROM bank_budgets WHERE category=$1', [category]);
+    return { category, monthlyLimit: 0, removed: true };
+  }
+  const r = await db.query(
+    `INSERT INTO bank_budgets(category,monthly_limit) VALUES($1,$2)
+     ON CONFLICT (category) DO UPDATE SET monthly_limit=$2, updated_at=now()
+     RETURNING *`, [category, n]);
+  await notify(db, 'Budget set: ' + category + ' £' + n + '/month');
+  return { budget: budgetRow(r.rows[0], 0) };
+}
+async function deleteBudget(db, id) {
+  const r = await db.query('DELETE FROM bank_budgets WHERE id=$1 RETURNING id', [id]);
+  if (!r.rows[0]) throw err('Budget not found');
+  return { deleted: r.rows[0].id };
+}
+
+/* --- Cashflow forecast: known outflows over the next N days (demo) --- */
+function addDays(dateStr, days) {
+  const d = new Date(dateStr + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+/* Next date a direct debit (day_of_month) is due on/after todayStr,
+   honouring last_run_month and short months (mirrors ddDue). */
+function nextDirectDebitDate(dd, todayStr) {
+  for (let offset = 0; offset <= 1; offset++) {
+    const base = new Date(Date.UTC(
+      Number(todayStr.slice(0, 4)), Number(todayStr.slice(5, 7)) - 1 + offset, 1));
+    const y = base.getUTCFullYear(), m = base.getUTCMonth() + 1;
+    const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const day = Math.min(dd.day_of_month, lastDay);
+    const date = y + '-' + String(m).padStart(2, '0') + '-' + String(day).padStart(2, '0');
+    if ((dd.last_run_month || '') === date.slice(0, 7)) continue; // already collected
+    // Due today or overdue this month: runDirectDebits would collect it now.
+    if (date < todayStr && offset === 0) return todayStr;
+    if (date >= todayStr) return date;
+  }
+  return null;
+}
+function forecastItems({ scheduled = [], directDebits = [], loans = [] }, todayStr, days) {
+  const horizon = addDays(todayStr, days);
+  const items = [];
+  for (const s of scheduled) {
+    if (!s.active) continue;
+    let date = scheduledRow(s).nextDate;
+    let guard = 0;
+    while (date <= horizon && guard++ < 60) {
+      if (date >= todayStr) items.push({ date, kind: 'scheduled',
+        label: 'Scheduled payment' + (s.external_name ? ' to ' + s.external_name : ''),
+        amount: parseFloat(s.amount), accountId: s.from_account_id });
+      date = advanceDate(date, s.frequency);
+    }
+  }
+  for (const d of directDebits) {
+    if (!d.active) continue;
+    const date = nextDirectDebitDate(d, todayStr);
+    if (date && date <= horizon) items.push({ date, kind: 'direct_debit',
+      label: 'Direct debit: ' + d.name, amount: parseFloat(d.amount),
+      accountId: d.from_account_id });
+  }
+  for (const l of loans) {
+    if (l.status !== 'active') continue;
+    // One monthly payment assumed inside any 30-day window.
+    items.push({ date: addDays(todayStr, Math.min(days, 30)), kind: 'loan_repayment',
+      label: 'Loan repayment' + (l.purpose ? ' (' + l.purpose + ')' : ''),
+      amount: Math.min(parseFloat(l.monthly_payment), parseFloat(l.outstanding)),
+      accountId: l.account_id });
+  }
+  return items.filter(i => i.amount > 0)
+    .sort((a, b) => a.date.localeCompare(b.date) || b.amount - a.amount);
+}
+async function cashflowForecast(db, days, todayStr) {
+  const n = Math.min(90, Math.max(1, Math.floor(parseFloat(days)) || 30));
+  const today = todayStr || new Date().toISOString().slice(0, 10);
+  const sum = await summary(db);
+  const scheduled = (await db.query(
+    'SELECT * FROM bank_scheduled WHERE active=TRUE ORDER BY next_date, id')).rows;
+  const directDebits = (await db.query(
+    'SELECT * FROM bank_direct_debits WHERE active=TRUE ORDER BY day_of_month, id')).rows;
+  const loans = (await db.query(
+    "SELECT * FROM bank_loans WHERE status='active' ORDER BY id")).rows;
+  const items = forecastItems({ scheduled, directDebits, loans }, today, n);
+  const totalOut = num(items.reduce((x, i) => x + i.amount, 0));
+  return { demo: true, days: n, from: today, to: addDays(today, n),
+    currentBalanceGBP: sum.totalBalance, forecastOut: totalOut,
+    projectedBalanceGBP: num(sum.totalBalance - totalOut),
+    shortfall: sum.totalBalance - totalOut < 0, items,
+    note: 'Demo forecast from scheduled payments, direct debits and loan repayments only — no real money.' };
+}
+
 module.exports = { getPool, passwordMatches, ensure, validAmount, num, getAccount,
   withTransaction, withSavepoint, lockAccount, lockAccounts,
   deposit, withdraw, transfer, acctRow, txRow, summary, err, notify, analytics,
@@ -859,4 +998,6 @@ module.exports = { getPool, passwordMatches, ensure, validAmount, num, getAccoun
   getRewards, redeemRewards, earnPoints, pointsForAmount, rewardsBalance,
   cardDetails, genCardNumber, formatCardNumber, genSortCode,
   integrationsStatus, stripSecrets, transactionEmailContent,
-  sendNotificationEmail, notifyByEmail, emailQueueStats };
+  sendNotificationEmail, notifyByEmail, emailQueueStats,
+  budgetRow, getBudgets, setBudget, deleteBudget,
+  addDays, nextDirectDebitDate, forecastItems, cashflowForecast };
