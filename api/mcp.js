@@ -1,6 +1,6 @@
 'use strict';
 const B = require('./_bank');
-// 38 MCP tools (added insights, search, statement CSV, alert rules, disputes).
+// 41 MCP tools (added net-worth trend, goal forecast, loan overpayment sim).
 const TOOLS = [
   { name: 'get_summary', description: 'Total balance, accounts count, this-month in/out (demo bank).', inputSchema: { type: 'object', properties: {} } },
   { name: 'list_accounts', description: 'List demo bank accounts with balances.', inputSchema: { type: 'object', properties: {} } },
@@ -40,6 +40,9 @@ const TOOLS = [
   { name: 'list_disputes', description: 'List demo transaction disputes with status and the disputed transaction details.', inputSchema: { type: 'object', properties: {} } },
   { name: 'create_dispute', description: 'Raise a demo dispute on a transaction (transaction_id, reason); one open dispute per transaction, moves no money.', inputSchema: { type: 'object', properties: { transaction_id: { type: 'number' }, reason: { type: 'string' } }, required: ['transaction_id', 'reason'] } },
   { name: 'update_dispute', description: 'Update a demo dispute status (open/investigating/resolved/rejected) with optional note.', inputSchema: { type: 'object', properties: { id: { type: 'number' }, status: { type: 'string' }, note: { type: 'string' } }, required: ['id', 'status'] } },
+  { name: 'get_net_worth_trend', description: 'Demo net-worth trend: month-end GBP balance rebuilt from demo transactions over the last months (2-24, default 6), with net change per month.', inputSchema: { type: 'object', properties: { months: { type: 'number' } } } },
+  { name: 'get_goal_forecast', description: 'Demo savings-goal forecast: remaining, months to goal and projected date at monthly_contribution (else the amount needed by each deadline), on-track flag.', inputSchema: { type: 'object', properties: { monthly_contribution: { type: 'number' } } } },
+  { name: 'simulate_loan_overpayment', description: 'Demo loan overpayment simulation (no payment made): by loan_id or outstanding/apr/monthly_payment, plus extra_monthly; returns months and interest saved.', inputSchema: { type: 'object', properties: { loan_id: { type: 'number' }, outstanding: { type: 'number' }, apr: { type: 'number' }, monthly_payment: { type: 'number' }, extra_monthly: { type: 'number' } } } },
 ];
 function validId(v) { const n = Math.floor(parseFloat(v)); return Number.isFinite(n) && n > 0 ? n : null; }
 function send(res, status, body) {
@@ -198,6 +201,14 @@ module.exports = async (req, res) => {
       data = await B.createDispute(db, { transactionId: args.transaction_id, reason: args.reason });
     } else if (name === 'update_dispute') {
       data = await B.updateDispute(db, args);
+    } else if (name === 'get_net_worth_trend') {
+      data = await B.getNetWorthTrend(db, args.months);
+    } else if (name === 'get_goal_forecast') {
+      data = await B.getGoalForecast(db, args.monthly_contribution);
+    } else if (name === 'simulate_loan_overpayment') {
+      data = await B.simulateLoanOverpaymentFor(db, { loan_id: args.loan_id,
+        outstanding: args.outstanding, apr: args.apr,
+        monthlyPayment: args.monthly_payment, extraMonthly: args.extra_monthly });
     } else return rpcErr(-32601, 'Unknown tool: ' + name);
     return send(res, 200, { jsonrpc: '2.0', id,
       result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] } });

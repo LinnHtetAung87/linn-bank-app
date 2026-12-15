@@ -54,6 +54,8 @@ module.exports = async (req, res) => {
         insights: await B.getSpendingInsights(db),
         alertRules: await B.getAlertRules(db),
         disputes: await B.listDisputes(db),
+        netWorthTrend: await B.getNetWorthTrend(db, 6),
+        goalForecast: await B.getGoalForecast(db),
         analytics: await B.analytics(db) });
     }
     if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
@@ -315,6 +317,9 @@ module.exports = async (req, res) => {
     }
     if (action === 'create_dispute') {
       return send(res, 200, { ok: true, ...(await B.createDispute(db, b)) });
+    }
+    if (action === 'simulate_loan_overpayment') {
+      return send(res, 200, { ok: true, ...(await B.simulateLoanOverpaymentFor(db, b)) });
     }
     if (action === 'update_dispute') {
       return send(res, 200, { ok: true, ...(await B.updateDispute(db, b)) });

@@ -29,7 +29,7 @@ async function load() {
   renderGoals(); renderScheduled(); renderNotifications(); renderAnalytics();
   renderPayees(); renderDirectDebits(); renderLoans(); renderCreditScore(); renderRewards();
   renderBudgets(); renderCashflow(); renderSafeAndSubs(); renderRoundups(); renderPaymentRequests();
-  renderInsights(); renderAlertRules(); renderDisputes();
+  renderInsights(); renderAlertRules(); renderDisputes(); renderNetWorthAndGoals();
   renderIntegrations();
 }
 function renderIntegrations() {
@@ -840,6 +840,54 @@ function renderAlertRules() {
     d.appendChild(del); box.appendChild(d);
   }
 }
+
+function renderNetWorthAndGoals() {
+  const trend = state.netWorthTrend || {};
+  const box = $('netWorthTrend');
+  if (box) {
+    box.textContent = '';
+    box.appendChild(el('p', 'Net-worth trend (DEMO) · change ' + gbp(trend.changeGBP || 0) +
+      (trend.changePct != null ? ' (' + trend.changePct + '%)' : ''), 'muted'));
+    (trend.series || []).forEach(s => box.appendChild(el('p',
+      s.month + ' · ' + gbp(s.balanceGBP) + ' · net ' + gbp(s.netChangeGBP))));
+  }
+  const gf = state.goalForecast || {};
+  const gbox = $('goalForecast');
+  if (gbox) {
+    gbox.textContent = '';
+    gbox.appendChild(el('p', 'Goal forecast (DEMO) · total remaining ' +
+      gbp(gf.totalRemaining || 0), 'muted'));
+    (gf.goals || []).forEach(g => gbox.appendChild(el('p',
+      g.name + ' · remaining ' + gbp(g.remaining) +
+      (g.monthsToGoal != null ? ' · ~' + g.monthsToGoal + ' months' +
+        (g.projectedDate ? ' (' + g.projectedDate + ')' : '') : ' · set a monthly saving') +
+      (g.onTrack === true ? ' · on track ✓' : g.onTrack === false ? ' · behind deadline' : ''))));
+    if (!(gf.goals || []).length) gbox.appendChild(el('p', 'No goals yet. · မရှိပါ။', 'muted'));
+  }
+  const sel = $('simLoan');
+  if (sel) {
+    const keep = sel.value; sel.textContent = '';
+    (state.loans || []).filter(l => l.status === 'active' || l.outstanding > 0)
+      .forEach(l => { const o = el('option', 'Loan #' + l.id + ' · ' + gbp(l.outstanding) +
+        ' · ' + l.apr + '% APR'); o.value = l.id; sel.appendChild(o); });
+    if (keep) sel.value = keep;
+  }
+}
+async function simulateLoan() {
+  $('simLoanError').textContent = '';
+  try {
+    const d = await api('POST', { action: 'simulate_loan_overpayment',
+      loan_id: $('simLoan').value ? Number($('simLoan').value) : undefined,
+      extraMonthly: Number($('simExtra').value) || 0 });
+    const box = $('simLoanResult'); box.textContent = '';
+    box.appendChild(el('p', 'DEMO simulation · baseline ' +
+      (d.baseline.months == null ? 'never pays off' : d.baseline.months + ' months') +
+      ' → with extra ' + (d.withExtra.months == null ? 'never pays off' : d.withExtra.months + ' months')));
+    if (d.monthsSaved != null) box.appendChild(el('p',
+      'Saves ' + d.monthsSaved + ' months and ' + gbp(d.interestSaved || 0) + ' interest (demo).'));
+  } catch (e) { $('simLoanError').textContent = e.message; }
+}
+
 function renderDisputes() {
   const box = $('disputesList'); if (!box) return; box.textContent = '';
   const list = (state.disputes && state.disputes.disputes) || [];
@@ -879,6 +927,7 @@ $('createAlertRuleBtn').onclick = async () => {
     $('alertThreshold').value = ''; toast('Alert set · သတ်မှတ်ပြီး'); load();
   } catch (e) { $('alertRuleError').textContent = e.message; }
 };
+$('simLoanBtn').onclick = simulateLoan;
 $('createDisputeBtn').onclick = async () => {
   $('disputeError').textContent = '';
   try {

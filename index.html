@@ -159,6 +159,20 @@
     </section>
 
     <section class="card">
+      <h2>Net worth, goals &amp; loan simulator · အသားတင်တန်ဖိုး <span class="badge">DEMO</span></h2>
+      <p class="muted">Month-end demo balance trend, savings-goal forecast and a loan overpayment simulation (no real money).</p>
+      <div id="netWorthTrend"></div>
+      <div id="goalForecast"></div>
+      <div class="grid">
+        <select id="simLoan"></select>
+        <input id="simExtra" type="number" min="0" step="0.01" placeholder="Extra per month £ (e.g. 50)">
+        <button id="simLoanBtn" class="primary pill">Simulate · စမ်းတွက်ရန်</button>
+      </div>
+      <div id="simLoanResult"></div>
+      <p id="simLoanError" class="error"></p>
+    </section>
+
+    <section class="card">
       <h2>Credit score <span class="badge">DEMO</span></h2>
       <div class="row between"><strong id="creditScore" class="score-big">—</strong>
         <span id="creditBand" class="badge"></span></div>

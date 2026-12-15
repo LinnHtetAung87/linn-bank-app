@@ -1415,6 +1415,100 @@ async function updateDispute(db, input) {
 }
 
 
+// ---- Audit 4: net-worth trend / goal forecast / loan overpayment sim (DEMO) ----
+function netWorthTrendFrom(txRows, accounts, months) {
+  const n = Math.min(24, Math.max(2, Math.floor(months) || 6));
+  const now = new Date(); const keys = [];
+  for (let i = n - 1; i >= 0; i--) {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+    keys.push(d.toISOString().slice(0, 7));
+  }
+  const rateOf = {}; (accounts || []).forEach(a => { rateOf[a.id] = RATES[a.currency] || 1; });
+  // Rebuild GBP balance at each month end from signed transaction amounts.
+  const signed = (txRows || []).map(t => {
+    const amt = Math.abs(parseFloat(t.amount) || 0) * (rateOf[t.account_id] || 1);
+    const when = t.created_at instanceof Date ? t.created_at.toISOString() : String(t.created_at || '');
+    return { month: when.slice(0, 7), delta: INFLOW.includes(t.type) ? amt : -amt };
+  }).filter(t => /^\d{4}-\d{2}$/.test(t.month));
+  let running = signed.filter(t => t.month < keys[0]).reduce((s, t) => s + t.delta, 0);
+  const series = keys.map(month => {
+    const inMonth = signed.filter(t => t.month === month);
+    const net = inMonth.reduce((s, t) => s + t.delta, 0);
+    running += net;
+    return { month, netChangeGBP: num(net), balanceGBP: num(running), transactions: inMonth.length };
+  });
+  const first = series[0].balanceGBP, last = series[series.length - 1].balanceGBP;
+  return { demo: true, months: n, series, changeGBP: num(last - first),
+    changePct: first ? num((last - first) / Math.abs(first) * 100) : null,
+    note: 'DEMO net-worth trend rebuilt from demo transactions (GBP-converted). No real money.' };
+}
+async function getNetWorthTrend(db, months) {
+  const tx = await db.query('SELECT account_id,type,amount,created_at FROM bank_transactions ORDER BY created_at, id');
+  const accts = await db.query('SELECT id,currency FROM bank_accounts');
+  return netWorthTrendFrom(tx.rows, accts.rows, months);
+}
+function goalForecastFrom(goals, monthlyContribution) {
+  const extra = Math.max(0, num(monthlyContribution) || 0);
+  const today = new Date();
+  const rows = (goals || []).map(g => {
+    const base = goalRow(g);
+    const remaining = Math.max(0, num(base.target - base.saved));
+    const pace = extra > 0 ? extra : (base.monthlyNeeded || 0);
+    const monthsToGoal = remaining === 0 ? 0 : (pace > 0 ? Math.ceil(remaining / pace) : null);
+    let projectedDate = null;
+    if (monthsToGoal != null) {
+      const d = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + monthsToGoal, 1));
+      projectedDate = d.toISOString().slice(0, 10);
+    }
+    return { ...base, remaining, assumedMonthly: pace, monthsToGoal, projectedDate,
+      onTrack: base.deadline && projectedDate ? projectedDate <= base.deadline : null };
+  });
+  return { demo: true, monthlyContribution: extra || null, goals: rows,
+    totalRemaining: num(rows.reduce((s, r) => s + r.remaining, 0)),
+    note: 'DEMO goal forecast: months at the assumed monthly saving (your figure, else the amount needed by each deadline).' };
+}
+async function getGoalForecast(db, monthlyContribution) {
+  const r = await db.query('SELECT * FROM bank_goals ORDER BY id');
+  return goalForecastFrom(r.rows, monthlyContribution);
+}
+function simulateLoanOverpayment(input) {
+  input = input || {};
+  const outstanding = num(input.outstanding), apr = num(input.apr);
+  const monthly = num(input.monthlyPayment), extra = Math.max(0, num(input.extraMonthly) || 0);
+  if (!(outstanding > 0)) throw err('outstanding must be more than 0');
+  if (!(monthly > 0)) throw err('monthlyPayment must be more than 0');
+  if (apr < 0 || apr > 100) throw err('apr must be 0-100');
+  const run = pay => {
+    let bal = outstanding, months = 0, interest = 0;
+    while (bal > 0.005 && months < 600) {
+      const i = bal * apr / 100 / 12; interest += i; bal += i;
+      const p = Math.min(pay, bal); bal -= p; months++;
+      if (p <= i && bal > 0.005) return { months: null, totalInterest: null, neverPaysOff: true };
+    }
+    return { months, totalInterest: num(interest), totalPaid: num(outstanding + interest) };
+  };
+  const baseline = run(monthly), withExtra = run(monthly + extra);
+  return { demo: true, outstanding, apr, monthlyPayment: monthly, extraMonthly: extra,
+    baseline, withExtra,
+    monthsSaved: baseline.months != null && withExtra.months != null
+      ? baseline.months - withExtra.months : null,
+    interestSaved: baseline.totalInterest != null && withExtra.totalInterest != null
+      ? num(baseline.totalInterest - withExtra.totalInterest) : null,
+    note: 'DEMO overpayment simulation only — no payment is made and no real loan changes.' };
+}
+async function simulateLoanOverpaymentFor(db, input) {
+  input = input || {};
+  if (input.loan_id != null || input.loanId != null) {
+    const id = Math.floor(parseFloat(input.loan_id != null ? input.loan_id : input.loanId));
+    const r = await db.query('SELECT * FROM bank_loans WHERE id=$1', [id]);
+    if (!r.rows[0]) throw err('Loan not found');
+    const loan = loanRow(r.rows[0]);
+    return { loan, ...simulateLoanOverpayment({ outstanding: loan.outstanding, apr: loan.apr,
+      monthlyPayment: loan.monthlyPayment, extraMonthly: input.extraMonthly }) };
+  }
+  return simulateLoanOverpayment(input);
+}
+
 module.exports = { getPool, passwordMatches, ensure, validAmount, num, getAccount,
   withTransaction, withSavepoint, lockAccount, lockAccounts,
   deposit, withdraw, transfer, acctRow, txRow, summary, err, notify, analytics,
@@ -1434,4 +1528,6 @@ module.exports = { getPool, passwordMatches, ensure, validAmount, num, getAccoun
   paymentRequestRow, listPaymentRequests, createPaymentRequest, settlePaymentRequest,
   spendingInsightsFrom, getSpendingInsights, searchTransactions, getStatementCsv,
   alertRuleRow, getAlertRules, setAlertRule, deleteAlertRule,
-  disputeRow, listDisputes, createDispute, updateDispute };
+  disputeRow, listDisputes, createDispute, updateDispute,
+  netWorthTrendFrom, getNetWorthTrend, goalForecastFrom, getGoalForecast,
+  simulateLoanOverpayment, simulateLoanOverpaymentFor };
