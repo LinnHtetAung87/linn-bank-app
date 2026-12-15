@@ -28,7 +28,7 @@ async function load() {
   renderAccounts(); renderCards(); renderTx(); fillSelects();
   renderGoals(); renderScheduled(); renderNotifications(); renderAnalytics();
   renderPayees(); renderDirectDebits(); renderLoans(); renderCreditScore(); renderRewards();
-  renderBudgets(); renderCashflow();
+  renderBudgets(); renderCashflow(); renderSafeAndSubs(); renderRoundups(); renderPaymentRequests();
   renderIntegrations();
 }
 function renderIntegrations() {
@@ -45,7 +45,7 @@ function renderIntegrations() {
     'Stripe: not applicable — demo bank, no real money.';
 }
 function fillSelects() {
-  for (const id of ['fromAccount', 'toAccount', 'cardAccount', 'goalAccount', 'schedFrom', 'payeeFrom', 'ddFrom', 'loanAccount', 'redeemAccount']) {
+  for (const id of ['fromAccount', 'toAccount', 'cardAccount', 'goalAccount', 'schedFrom', 'payeeFrom', 'ddFrom', 'loanAccount', 'redeemAccount', 'roundupSource', 'roundupTarget', 'splitAccount']) {
     const s = $(id), keep = s.value; s.textContent = '';
     for (const a of state.accounts) { const o = el('option', a.name + ' (' + money(a.balance, a.currency) + ')'); o.value = a.id; s.appendChild(o); }
     if (keep) s.value = keep;
@@ -679,5 +679,117 @@ function renderCashflow() {
     box.appendChild(row);
   }
 }
+
+
+/* --- Safe-to-spend, subscriptions, round-ups, split bills (EN / မြန်မာ, DEMO) --- */
+function renderSafeAndSubs() {
+  const s = state.safeToSpend;
+  if (s) {
+    $('safeAmount').textContent = gbp(s.safeToSpend);
+    $('safePerDay').textContent = gbp(s.safePerDay) + ' / day · တစ်ရက်';
+    $('safeNote').textContent = 'Balance ' + gbp(s.totalBalanceGBP) +
+      ' − 30-day outflows ' + gbp(s.forecastOut30d) +
+      ' − goals ' + gbp(s.goalMonthlyNeeded) + '/month' +
+      (s.shortfall ? ' ⚠️ shortfall · ငွေ မလောက်နိုင်ပါ' : '') +
+      ' · ' + s.daysLeftInMonth + ' days left this month (DEMO)';
+  }
+  const box = $('subscriptionsList'); box.textContent = '';
+  const subs = (state.subscriptions && state.subscriptions.subscriptions) || [];
+  if (!subs.length) {
+    box.appendChild(el('p', 'No recurring payments detected yet. · မတွေ့သေးပါ။', 'muted'));
+    return;
+  }
+  box.appendChild(el('p', 'Estimated ' + gbp(state.subscriptions.monthlyTotal) +
+    '/month in subscriptions · လစဉ် ခန့်မှန်း', 'muted'));
+  for (const x of subs) {
+    const row = el('div', '', 'tx');
+    row.appendChild(el('span', '↻', 'tx-icon'));
+    const left = el('div', '', 'tx-main');
+    left.appendChild(el('div', x.label + ' · ' + x.cadence + ' · ×' + x.occurrences));
+    left.appendChild(el('div', 'next expected ' + (x.nextExpected || '—') +
+      ' · ' + gbp(x.monthlyCost) + '/month', 'muted'));
+    row.append(left, el('strong', gbp(x.avgAmount)));
+    box.appendChild(row);
+  }
+}
+function renderRoundups() {
+  const r = state.roundups; if (!r) return;
+  const s = r.settings || {};
+  if (s.sourceAccountId) $('roundupSource').value = s.sourceAccountId;
+  if (s.targetAccountId) $('roundupTarget').value = s.targetAccountId;
+  $('roundupMultiplier').value = String(s.multiplier || 1);
+  $('roundupToggleBtn').textContent = s.enabled
+    ? 'Turn off round-ups · ပိတ်ရန်' : 'Turn on round-ups · ဖွင့်ရန်';
+  $('roundupSummary').textContent = (s.enabled ? 'On ×' + s.multiplier : 'Off') +
+    ' · pending ' + gbp(r.pendingTotal || 0) + ' from ' + (r.pending || []).length +
+    ' purchase(s) · saved so far ' + gbp(r.totalSaved || 0) +
+    ' · အပိုငွေ စုဆောင်းမှု (DEMO, no real money)';
+  const box = $('roundupHistory'); box.textContent = '';
+  for (const h of (r.history || []).slice(0, 10)) {
+    const row = el('div', '', 'tx');
+    row.appendChild(el('span', '◍', 'tx-icon in'));
+    const left = el('div', '', 'tx-main');
+    left.appendChild(el('div', 'Round-up saved · စုပြီး'));
+    left.appendChild(el('div', new Date(h.createdAt).toLocaleString('en-GB'), 'muted'));
+    row.append(left, el('strong', '+' + gbp(h.amount), 'green'));
+    box.appendChild(row);
+  }
+}
+$('roundupToggleBtn').onclick = async () => {
+  $('roundupError').textContent = '';
+  const enabled = !(state.roundups && state.roundups.settings.enabled);
+  try {
+    await api('POST', { action: 'set_roundup', enabled,
+      sourceAccountId: $('roundupSource').value, targetAccountId: $('roundupTarget').value,
+      multiplier: $('roundupMultiplier').value });
+    toast(enabled ? 'Round-ups on · ဖွင့်ပြီး' : 'Round-ups off · ပိတ်ပြီး'); load();
+  } catch (e) { $('roundupError').textContent = e.message; }
+};
+$('roundupApplyBtn').onclick = async () => {
+  $('roundupError').textContent = '';
+  try {
+    const d = await api('POST', { action: 'apply_roundups' });
+    toast(d.applied ? 'Saved ' + gbp(d.total) + ' from ' + d.applied + ' purchase(s)'
+      : 'No new spending to round up'); load();
+  } catch (e) { $('roundupError').textContent = e.message; }
+};
+function renderPaymentRequests() {
+  const box = $('paymentRequestsList'); box.textContent = '';
+  const list = state.paymentRequests || [];
+  if (!list.length) {
+    box.appendChild(el('p', 'No split bills yet. · မရှိသေးပါ။', 'muted'));
+    return;
+  }
+  for (const r of list) {
+    const d = el('div', '', 'account');
+    const top = el('div', '', 'row between');
+    top.appendChild(el('strong', r.title + (r.status === 'settled' ? ' ✓ settled · ပြီးပြီ' : '')));
+    top.appendChild(el('span', gbp(r.perPerson) + ' each', 'bal'));
+    d.appendChild(top);
+    d.appendChild(el('div', 'Total ' + gbp(r.total) + ' · ' + r.people + ' people · ' +
+      r.paidCount + '/' + (r.people - 1) + ' friends paid · collected ' + gbp(r.collected), 'muted'));
+    if (r.status === 'open') {
+      const btn = el('button', 'Record a payment · ငွေလက်ခံပြီး', 'ghost small');
+      btn.onclick = async () => {
+        try {
+          const x = await api('POST', { action: 'settle_payment_request', id: r.id });
+          toast('Received ' + gbp(x.received)); load();
+        } catch (e) { toast(e.message); }
+      };
+      d.appendChild(btn);
+    }
+    box.appendChild(d);
+  }
+}
+$('createSplitBtn').onclick = async () => {
+  $('splitError').textContent = '';
+  try {
+    await api('POST', { action: 'create_payment_request', title: $('splitTitle').value,
+      total: $('splitTotal').value, people: $('splitPeople').value,
+      accountId: $('splitAccount').value });
+    $('splitTitle').value = ''; $('splitTotal').value = '';
+    toast('Split bill created · ဖန်တီးပြီး'); load();
+  } catch (e) { $('splitError').textContent = e.message; }
+};
 
 if (pw()) $('loginBtn').click();

@@ -92,6 +92,25 @@ async function ensure(db) {
       created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
     await db.query(`ALTER TABLE bank_goals ADD COLUMN IF NOT EXISTS deadline DATE`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_roundup_settings(
+      id INT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      source_account_id INT REFERENCES bank_accounts(id) ON DELETE SET NULL,
+      target_account_id INT REFERENCES bank_accounts(id) ON DELETE SET NULL,
+      multiplier INT NOT NULL DEFAULT 1,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_roundups(
+      id SERIAL PRIMARY KEY,
+      source_tx_id INT NOT NULL UNIQUE REFERENCES bank_transactions(id) ON DELETE CASCADE,
+      source_account_id INT, target_account_id INT,
+      amount NUMERIC(14,2) NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    await db.query(`CREATE TABLE IF NOT EXISTS bank_payment_requests(
+      id SERIAL PRIMARY KEY, title TEXT NOT NULL,
+      account_id INT REFERENCES bank_accounts(id) ON DELETE SET NULL,
+      total NUMERIC(14,2) NOT NULL, people INT NOT NULL DEFAULT 2,
+      per_person NUMERIC(14,2) NOT NULL, paid_count INT NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'open',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
   })();
   return ready;
 }
@@ -987,6 +1006,213 @@ async function cashflowForecast(db, days, todayStr) {
     note: 'Demo forecast from scheduled payments, direct debits and loan repayments only — no real money.' };
 }
 
+
+/* --- Round-ups, subscription detection, safe-to-spend, split bills (DEMO) --- */
+function roundupFor(amount, multiplier) {
+  const a = num(amount); if (!(a > 0)) return 0;
+  const m = Math.min(5, Math.max(1, Math.floor(parseFloat(multiplier)) || 1));
+  const diff = num(Math.ceil(a) - a);
+  return num(diff * m);
+}
+function roundupSettingsRow(r) {
+  if (!r) return { enabled: false, sourceAccountId: null, targetAccountId: null, multiplier: 1 };
+  return { enabled: !!r.enabled, sourceAccountId: r.source_account_id,
+    targetAccountId: r.target_account_id, multiplier: r.multiplier || 1 };
+}
+async function getRoundups(db) {
+  const s = (await db.query('SELECT * FROM bank_roundup_settings WHERE id=1')).rows[0];
+  const settings = roundupSettingsRow(s);
+  const hist = await db.query('SELECT * FROM bank_roundups ORDER BY id DESC LIMIT 50');
+  const total = await db.query('SELECT COALESCE(SUM(amount),0) AS total, COUNT(*)::int AS n FROM bank_roundups');
+  let pending = [];
+  if (settings.sourceAccountId) {
+    const cand = await db.query(
+      `SELECT t.* FROM bank_transactions t
+       WHERE t.account_id=$1 AND t.type IN ('withdraw','payee','direct_debit')
+         AND NOT EXISTS (SELECT 1 FROM bank_roundups r WHERE r.source_tx_id=t.id)
+       ORDER BY t.id DESC LIMIT 100`, [settings.sourceAccountId]);
+    pending = cand.rows.map(tx => ({ txId: tx.id, amount: parseFloat(tx.amount),
+      note: tx.note, counterparty: tx.counterparty, createdAt: tx.created_at,
+      roundup: roundupFor(tx.amount, settings.multiplier) })).filter(x => x.roundup > 0);
+  }
+  return { demo: true, settings,
+    pending, pendingTotal: num(pending.reduce((x, i) => x + i.roundup, 0)),
+    history: hist.rows.map(r => ({ id: r.id, sourceTxId: r.source_tx_id,
+      sourceAccountId: r.source_account_id, targetAccountId: r.target_account_id,
+      amount: parseFloat(r.amount), createdAt: r.created_at })),
+    totalSaved: num(parseFloat(total.rows[0].total)), count: total.rows[0].n,
+    note: 'Demo round-ups: spare change from spending moved to savings. No real money.' };
+}
+async function setRoundup(db, input) {
+  input = input || {};
+  const enabled = !!input.enabled;
+  const sourceId = validAccountId(input.sourceAccountId);
+  const targetId = validAccountId(input.targetAccountId);
+  const multiplier = Math.min(5, Math.max(1, Math.floor(parseFloat(input.multiplier)) || 1));
+  if (enabled) {
+    if (!sourceId || !targetId) throw err('Choose source and target accounts');
+    if (sourceId === targetId) throw err('Source and target must be different accounts');
+    if (!await getAccount(db, sourceId) || !await getAccount(db, targetId))
+      throw err('Account not found');
+  }
+  const r = await db.query(
+    `INSERT INTO bank_roundup_settings(id,enabled,source_account_id,target_account_id,multiplier,updated_at)
+     VALUES(1,$1,$2,$3,$4,now())
+     ON CONFLICT(id) DO UPDATE SET enabled=$1,source_account_id=$2,target_account_id=$3,multiplier=$4,updated_at=now()
+     RETURNING *`, [enabled, sourceId, targetId, multiplier]);
+  await notify(db, enabled ? 'Round-ups on (demo): spare change to savings ×' + multiplier
+    : 'Round-ups off (demo)');
+  return { settings: roundupSettingsRow(r.rows[0]), roundups: await getRoundups(db) };
+}
+async function applyRoundups(db) {
+  return withTransaction(db, async tx => {
+    const s = (await tx.query('SELECT * FROM bank_roundup_settings WHERE id=1')).rows[0];
+    const settings = roundupSettingsRow(s);
+    if (!settings.enabled) throw err('Round-ups are off — turn them on first');
+    const cand = await tx.query(
+      `SELECT t.* FROM bank_transactions t
+       WHERE t.account_id=$1 AND t.type IN ('withdraw','payee','direct_debit')
+         AND NOT EXISTS (SELECT 1 FROM bank_roundups r WHERE r.source_tx_id=t.id)
+       ORDER BY t.id ASC LIMIT 100 FOR UPDATE OF t`, [settings.sourceAccountId]);
+    const items = cand.rows.map(row => ({ row, roundup: roundupFor(row.amount, settings.multiplier) }))
+      .filter(x => x.roundup > 0);
+    const total = num(items.reduce((x, i) => x + i.roundup, 0));
+    if (!items.length || total <= 0)
+      return { applied: 0, total: 0, message: 'No new spending to round up (demo)' };
+    const locked = await lockAccounts(tx, [settings.sourceAccountId, settings.targetAccountId]);
+    const from = locked.get(settings.sourceAccountId), to = locked.get(settings.targetAccountId);
+    if (!from || !to) throw err('Account not found');
+    if (from.frozen || to.frozen) throw err('One of the accounts is frozen');
+    if (parseFloat(from.balance) < total) throw err('Insufficient balance for round-ups');
+    // Claim each source tx first (unique) so a concurrent apply cannot double-save.
+    for (const i of items)
+      await tx.query(
+        'INSERT INTO bank_roundups(source_tx_id,source_account_id,target_account_id,amount) VALUES($1,$2,$3,$4)',
+        [i.row.id, settings.sourceAccountId, settings.targetAccountId, i.roundup]);
+    await applyTx(tx, from, 'transfer_out', total, 'Round-ups (demo) ×' + items.length, to.name, -total, 'Savings');
+    await applyTx(tx, to, 'transfer_in', total, 'Round-ups (demo) ×' + items.length, from.name, total, 'Savings');
+    await notify(tx, 'Round-ups saved ' + total + ' to ' + to.name + ' (demo)');
+    return { applied: items.length, total,
+      items: items.map(i => ({ txId: i.row.id, amount: parseFloat(i.row.amount), roundup: i.roundup })) };
+  });
+}
+function detectSubscriptions(rows, todayStr) {
+  const today = todayStr || new Date().toISOString().slice(0, 10);
+  const groups = {};
+  for (const r of rows || []) {
+    if (!['withdraw', 'payee', 'direct_debit'].includes(r.type)) continue;
+    const label = String(r.counterparty || r.note || '').trim();
+    if (!label || /round-up|scheduled payment|opening/i.test(label)) continue;
+    const key = label.toLowerCase().replace(/\s+/g, ' ');
+    (groups[key] = groups[key] || { label, txs: [] }).txs.push(r);
+  }
+  const out = [];
+  for (const g of Object.values(groups)) {
+    if (g.txs.length < 2) continue;
+    const sorted = [...g.txs].sort((a, b) =>
+      new Date(a.created_at || a.createdAt) - new Date(b.created_at || b.createdAt));
+    const amounts = sorted.map(x => parseFloat(x.amount));
+    const avg = amounts.reduce((a, b) => a + b, 0) / amounts.length;
+    // Recurring = similar amounts (within 20% of average) at least twice.
+    if (!amounts.every(a => Math.abs(a - avg) <= Math.max(1, avg * 0.2))) continue;
+    const dates = sorted.map(x => new Date(x.created_at || x.createdAt).getTime()).filter(isFinite);
+    const gaps = dates.slice(1).map((d, i) => (d - dates[i]) / 864e5).filter(d => d > 0);
+    const avgGap = gaps.length ? gaps.reduce((a, b) => a + b, 0) / gaps.length : 30;
+    const cadence = avgGap <= 10 ? 'weekly' : avgGap <= 45 ? 'monthly' : 'irregular';
+    const monthlyCost = cadence === 'weekly' ? avg * 52 / 12 : avg * 30 / Math.max(avgGap, 1);
+    const last = dates.length ? new Date(Math.max(...dates)) : null;
+    const next = last ? new Date(last.getTime() + avgGap * 864e5) : null;
+    out.push({ label: g.label, occurrences: sorted.length, avgAmount: num(avg),
+      lastAmount: num(amounts[amounts.length - 1]), cadence,
+      avgGapDays: Math.round(avgGap), monthlyCost: num(monthlyCost),
+      lastDate: last ? last.toISOString().slice(0, 10) : null,
+      nextExpected: next ? next.toISOString().slice(0, 10) : null,
+      category: sorted[sorted.length - 1].category || 'Other' });
+  }
+  out.sort((a, b) => b.monthlyCost - a.monthlyCost);
+  return { demo: true, asOf: today, subscriptions: out,
+    monthlyTotal: num(out.reduce((s, x) => s + x.monthlyCost, 0)),
+    note: 'Detected from repeated similar demo payments — check before cancelling anything real.' };
+}
+async function getSubscriptions(db) {
+  const r = await db.query('SELECT * FROM bank_transactions ORDER BY id DESC LIMIT 500');
+  return detectSubscriptions(r.rows);
+}
+async function safeToSpend(db, todayStr) {
+  const today = todayStr || new Date().toISOString().slice(0, 10);
+  const sum = await summary(db);
+  const forecast = await cashflowForecast(db, 30, today);
+  const budgets = await getBudgets(db);
+  const budgetRemaining = num(budgets.budgets.reduce(
+    (s, b) => s + Math.max(0, b.remaining || 0), 0));
+  const goals = (await db.query('SELECT * FROM bank_goals ORDER BY id')).rows.map(g => goalRow(g, today));
+  const goalMonthly = num(goals.reduce((s, g) => s + (g.monthlyNeeded || 0), 0));
+  const subs = await getSubscriptions(db);
+  const reserved = num(forecast.forecastOut + goalMonthly);
+  const safe = num(sum.totalBalance - reserved);
+  const endOfMonth = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0));
+  const daysLeft = Math.max(1, Math.round(
+    (endOfMonth - Date.parse(today + 'T00:00:00Z')) / 864e5) + 1);
+  return { demo: true, asOf: today, totalBalanceGBP: sum.totalBalance,
+    forecastOut30d: forecast.forecastOut, goalMonthlyNeeded: goalMonthly,
+    budgetRemainingThisMonth: budgetRemaining,
+    subscriptionsMonthly: subs.monthlyTotal, subscriptionCount: subs.subscriptions.length,
+    reserved, safeToSpend: safe, daysLeftInMonth: daysLeft,
+    safePerDay: num(Math.max(0, safe) / daysLeft),
+    shortfall: safe < 0,
+    note: 'Demo safe-to-spend = balance − next-30-days known outflows − goal monthly needed. Budgets/subscriptions shown for context (already partly in forecast). No real money.' };
+}
+function paymentRequestRow(r) {
+  const total = parseFloat(r.total), per = parseFloat(r.per_person);
+  return { id: r.id, title: r.title, accountId: r.account_id, total,
+    people: r.people, perPerson: per, paidCount: r.paid_count,
+    collected: num(per * r.paid_count),
+    outstanding: num(Math.max(0, total - per * r.paid_count - per)), // others still owe (excl. organiser share)
+    status: r.status, createdAt: r.created_at };
+}
+async function listPaymentRequests(db) {
+  const r = await db.query('SELECT * FROM bank_payment_requests ORDER BY id DESC LIMIT 50');
+  return { demo: true, requests: r.rows.map(paymentRequestRow) };
+}
+async function createPaymentRequest(db, input) {
+  input = input || {};
+  const title = String(input.title || '').trim().slice(0, 120);
+  if (!title) throw err('Title is required');
+  const total = validAmount(input.total != null ? input.total : input.amount);
+  if (!total) throw err('Total must be more than 0');
+  const people = Math.floor(parseFloat(input.people));
+  if (!(people >= 2 && people <= 50)) throw err('People must be 2–50 (including you)');
+  const accountId = validAccountId(input.accountId);
+  if (!accountId || !await getAccount(db, accountId)) throw err('Account not found');
+  const per = num(total / people);
+  const r = await db.query(
+    `INSERT INTO bank_payment_requests(title,account_id,total,people,per_person)
+     VALUES($1,$2,$3,$4,$5) RETURNING *`, [title, accountId, total, people, per]);
+  await notify(db, 'Split bill created: ' + title + ' — ' + per + ' each × ' + people + ' (demo)');
+  return { request: paymentRequestRow(r.rows[0]) };
+}
+async function settlePaymentRequest(db, id) {
+  return withTransaction(db, async tx => {
+    const r = await tx.query('SELECT * FROM bank_payment_requests WHERE id=$1 FOR UPDATE', [id]);
+    const req = r.rows[0]; if (!req) throw err('Payment request not found');
+    if (req.status !== 'open') throw err('This split bill is already settled');
+    if (req.paid_count >= req.people - 1) throw err('Everyone has already paid');
+    const acct = await lockAccount(tx, req.account_id);
+    if (!acct) throw err('Account not found');
+    if (acct.frozen) throw err('Account is frozen');
+    const per = parseFloat(req.per_person);
+    await applyTx(tx, acct, 'deposit', per, 'Split bill: ' + req.title, 'Demo friend', per, 'Income');
+    const paid = req.paid_count + 1;
+    const status = paid >= req.people - 1 ? 'settled' : 'open';
+    const upd = await tx.query(
+      'UPDATE bank_payment_requests SET paid_count=$1,status=$2 WHERE id=$3 RETURNING *',
+      [paid, status, id]);
+    await notify(tx, 'Split bill payment received: ' + per + ' for ' + req.title +
+      (status === 'settled' ? ' — settled 🎉' : '') + ' (demo)');
+    return { request: paymentRequestRow(upd.rows[0]), received: per };
+  });
+}
+
 module.exports = { getPool, passwordMatches, ensure, validAmount, num, getAccount,
   withTransaction, withSavepoint, lockAccount, lockAccounts,
   deposit, withdraw, transfer, acctRow, txRow, summary, err, notify, analytics,
@@ -1000,4 +1226,7 @@ module.exports = { getPool, passwordMatches, ensure, validAmount, num, getAccoun
   integrationsStatus, stripSecrets, transactionEmailContent,
   sendNotificationEmail, notifyByEmail, emailQueueStats,
   budgetRow, getBudgets, setBudget, deleteBudget,
-  addDays, nextDirectDebitDate, forecastItems, cashflowForecast };
+  addDays, nextDirectDebitDate, forecastItems, cashflowForecast,
+  roundupFor, getRoundups, setRoundup, applyRoundups,
+  detectSubscriptions, getSubscriptions, safeToSpend,
+  paymentRequestRow, listPaymentRequests, createPaymentRequest, settlePaymentRequest };

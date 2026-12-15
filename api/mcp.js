@@ -1,6 +1,6 @@
 'use strict';
 const B = require('./_bank');
-// 21 MCP tools (added get_budgets, set_budget, get_cashflow_forecast).
+// 29 MCP tools (added round-ups, subscriptions, safe-to-spend, split-bill requests).
 const TOOLS = [
   { name: 'get_summary', description: 'Total balance, accounts count, this-month in/out (demo bank).', inputSchema: { type: 'object', properties: {} } },
   { name: 'list_accounts', description: 'List demo bank accounts with balances.', inputSchema: { type: 'object', properties: {} } },
@@ -23,6 +23,14 @@ const TOOLS = [
   { name: 'get_budgets', description: 'Category monthly budgets with this-month spend, remaining and over-budget flags (demo).', inputSchema: { type: 'object', properties: {} } },
   { name: 'set_budget', description: 'Set a category monthly budget limit (demo); monthly_limit 0 removes it.', inputSchema: { type: 'object', properties: { category: { type: 'string' }, monthly_limit: { type: 'number' } }, required: ['category', 'monthly_limit'] } },
   { name: 'get_cashflow_forecast', description: 'Forecast known outflows (scheduled payments, direct debits, loan repayments) over the next days (default 30) vs current balance (demo, no real money).', inputSchema: { type: 'object', properties: { days: { type: 'number' } } } },
+  { name: 'get_roundups', description: 'Demo round-ups: settings, pending spare-change total from recent spending, history and total saved.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'set_roundup', description: 'Turn demo round-ups on/off: enabled, source_account_id, target_account_id, multiplier 1-5.', inputSchema: { type: 'object', properties: { enabled: { type: 'boolean' }, source_account_id: { type: 'number' }, target_account_id: { type: 'number' }, multiplier: { type: 'number' } }, required: ['enabled'] } },
+  { name: 'apply_roundups', description: 'Apply pending demo round-ups now: move spare change from source to target account (each spending tx rounded once).', inputSchema: { type: 'object', properties: {} } },
+  { name: 'get_subscriptions', description: 'Detect recurring payments/subscriptions from repeated similar demo transactions: avg amount, cadence, monthly cost, next expected.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'get_safe_to_spend', description: 'Demo safe-to-spend: balance minus 30-day known outflows and goal monthly needed, plus safe-per-day to month end.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'list_payment_requests', description: 'List demo split-bill payment requests with per-person amount, paid count and status.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'create_payment_request', description: 'Create a demo split bill: title, account_id, total, people (2-50 including you); per-person share computed.', inputSchema: { type: 'object', properties: { title: { type: 'string' }, account_id: { type: 'number' }, total: { type: 'number' }, people: { type: 'number' } }, required: ['title', 'account_id', 'total', 'people'] } },
+  { name: 'settle_payment_request', description: 'Record one demo friend paying their split-bill share into the account; settles when all others have paid.', inputSchema: { type: 'object', properties: { id: { type: 'number' } }, required: ['id'] } },
 ];
 function validId(v) { const n = Math.floor(parseFloat(v)); return Number.isFinite(n) && n > 0 ? n : null; }
 function send(res, status, body) {
@@ -137,6 +145,27 @@ module.exports = async (req, res) => {
       data = await B.setBudget(db, category, limit);
     } else if (name === 'get_cashflow_forecast') {
       data = await B.cashflowForecast(db, args.days);
+    } else if (name === 'get_roundups') {
+      data = await B.getRoundups(db);
+    } else if (name === 'set_roundup') {
+      data = await B.setRoundup(db, { enabled: !!args.enabled,
+        sourceAccountId: args.source_account_id, targetAccountId: args.target_account_id,
+        multiplier: args.multiplier });
+    } else if (name === 'apply_roundups') {
+      data = await B.applyRoundups(db);
+    } else if (name === 'get_subscriptions') {
+      data = await B.getSubscriptions(db);
+    } else if (name === 'get_safe_to_spend') {
+      data = await B.safeToSpend(db);
+    } else if (name === 'list_payment_requests') {
+      data = await B.listPaymentRequests(db);
+    } else if (name === 'create_payment_request') {
+      data = await B.createPaymentRequest(db, { title: args.title,
+        accountId: args.account_id, total: args.total, people: args.people });
+    } else if (name === 'settle_payment_request') {
+      const rid = validId(args.id);
+      if (!rid) return rpcErr(-32602, 'id must be a positive number');
+      data = await B.settlePaymentRequest(db, rid);
     } else return rpcErr(-32601, 'Unknown tool: ' + name);
     return send(res, 200, { jsonrpc: '2.0', id,
       result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] } });

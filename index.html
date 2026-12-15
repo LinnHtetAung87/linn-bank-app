@@ -91,6 +91,45 @@
     </section>
 
     <section class="card">
+      <h2>Safe to spend · သုံးနိုင်သော ပမာဏ <span class="badge">DEMO</span></h2>
+      <div class="row between"><strong id="safeAmount" class="score-big">—</strong>
+        <span id="safePerDay" class="muted"></span></div>
+      <p class="muted" id="safeNote"></p>
+      <h3>Subscriptions detected · စာရင်းသွင်းမှုများ</h3>
+      <div id="subscriptionsList"></div>
+    </section>
+
+    <section class="card">
+      <h2>Round-ups · အပိုငွေ စုဆောင်းမှု <span class="badge">DEMO</span></h2>
+      <p class="muted" id="roundupSummary">Spare change from spending, moved to savings.</p>
+      <div class="grid">
+        <select id="roundupSource"></select>
+        <select id="roundupTarget"></select>
+        <select id="roundupMultiplier">
+          <option value="1">×1 round-up</option><option value="2">×2</option>
+          <option value="3">×3</option><option value="5">×5</option>
+        </select>
+        <button id="roundupToggleBtn" class="primary pill">Turn on round-ups · ဖွင့်ရန်</button>
+        <button id="roundupApplyBtn" class="ghost pill">Apply now · ယခု စုရန်</button>
+      </div>
+      <p id="roundupError" class="error"></p>
+      <div id="roundupHistory"></div>
+    </section>
+
+    <section class="card">
+      <h2>Split a bill · ငွေခွဲရန် <span class="badge">DEMO</span></h2>
+      <div id="paymentRequestsList"></div>
+      <div class="grid">
+        <input id="splitTitle" placeholder="Title (e.g. Dinner)">
+        <input id="splitTotal" type="number" min="0" step="0.01" placeholder="Total £">
+        <input id="splitPeople" type="number" min="2" max="50" step="1" placeholder="People incl. you" value="2">
+        <select id="splitAccount"></select>
+        <button id="createSplitBtn" class="primary pill">Create split · ဖန်တီးရန်</button>
+      </div>
+      <p id="splitError" class="error"></p>
+    </section>
+
+    <section class="card">
       <h2>Credit score <span class="badge">DEMO</span></h2>
       <div class="row between"><strong id="creditScore" class="score-big">—</strong>
         <span id="creditBand" class="badge"></span></div>

@@ -47,6 +47,10 @@ module.exports = async (req, res) => {
         rewards: await B.getRewards(db),
         budgets: await B.getBudgets(db),
         cashflow: await B.cashflowForecast(db, 30),
+        roundups: await B.getRoundups(db),
+        subscriptions: await B.getSubscriptions(db),
+        safeToSpend: await B.safeToSpend(db),
+        paymentRequests: (await B.listPaymentRequests(db)).requests,
         analytics: await B.analytics(db) });
     }
     if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
@@ -259,6 +263,18 @@ module.exports = async (req, res) => {
     }
     if (action === 'get_cashflow') {
       return send(res, 200, { ok: true, cashflow: await B.cashflowForecast(db, b.days) });
+    }
+    if (action === 'set_roundup') {
+      return send(res, 200, { ok: true, ...(await B.setRoundup(db, b)) });
+    }
+    if (action === 'apply_roundups') {
+      return send(res, 200, { ok: true, ...(await B.applyRoundups(db)) });
+    }
+    if (action === 'create_payment_request') {
+      return send(res, 200, { ok: true, ...(await B.createPaymentRequest(db, b)) });
+    }
+    if (action === 'settle_payment_request') {
+      return send(res, 200, { ok: true, ...(await B.settlePaymentRequest(db, b.id)) });
     }
     if (action === 'toggle_scheduled') {
       // Pause/resume. Resuming a payment whose date passed while paused
